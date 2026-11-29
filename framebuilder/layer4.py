@@ -21,25 +21,41 @@ class Base:
         pass
 
 
-    def create_pseudo_header(self, packet):
+    def create_pseudo_header(self, packet, keep_checksum=False):
         '''
         Create the layer 4 pseudo header and update its length field
         :param packet: Layer 3 packet object
+        :param keep_checksum: <bool> keep the current checksum value (used for
+                              received segments/datagrams, so that the
+                              checksum from the wire can be verified)
+
+        CHANGED: Setting pseudo_header resets the checksum. For received
+        segments this discarded the checksum read from the wire, and
+        verify_checksum() then compared the data against a freshly calculated
+        checksum - i.e. it was always "valid". The received value is now kept
+        if keep_checksum is True.
+        CHANGED: The segment length is determined with a dummy checksum, so
+        that get_bytes() does not calculate a (useless) checksum over a
+        pseudo header with a wrong length field.
         '''
-        self.pseudo_header = packet.create_pseudo_header()
+        old_checksum = self._checksum
+        self._checksum = 0
+        seg_len = len(self.get_bytes())
+        pseudo_header = packet.create_pseudo_header()
 
         if packet.version == 4:
             # IPv4
             self._layer3_proto = 0x0800
-            new_len_bytes = tools.to_bytes(len(self.get_bytes()), 2)
-            self.pseudo_header = tools.set_bytes_at(self.pseudo_header,
-                    new_len_bytes, 10)
+            pseudo_header = tools.set_bytes_at(pseudo_header,
+                    tools.to_bytes(seg_len, 2), 10)
         elif packet.version == 6:
             # IPv6
             self._layer3_proto = 0x86dd
-            new_len_bytes = tools.to_bytes(len(self.get_bytes()), 4)
-            self.pseudo_header = tools.set_bytes_at(self.pseudo_header,
-                    new_len_bytes, 32)
+            pseudo_header = tools.set_bytes_at(pseudo_header,
+                    tools.to_bytes(seg_len, 4), 32)
+        self.pseudo_header = pseudo_header
+        if keep_checksum:
+            self._checksum = old_checksum
 
 
     def update_checksum(self):
@@ -57,6 +73,10 @@ class Base:
         '''
         Verify Layer4 checksum
         '''
+        # CHANGED: without pseudo header no verification is possible (the old
+        # code raised a TypeError)
+        if self.pseudo_header is None:
+            return False
         result = tools.calc_chksum(self.pseudo_header +
                 self.get_bytes() +
                 b'\x00' * (len(self.payload) % 2))

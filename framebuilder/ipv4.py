@@ -1,9 +1,11 @@
 '''Module for IPv4 functions'''
 
+import struct
 from socket import inet_aton, inet_ntoa
 from copy import copy
 from random import randrange
 from math import ceil
+from time import monotonic
 from framebuilder.errors import InvalidIPv4AddrException, \
                                 IncompleteIPv4HeaderException, \
                                 InvalidInterfaceException, \
@@ -13,6 +15,8 @@ from framebuilder import tools
 from framebuilder import eth
 
 MAX_TTL = 64
+# CHANGED: reassembly timeout in seconds (RFC 791 suggests 15 seconds)
+FRAG_TIMEOUT = 30
 
 class IPv4Option:
     '''Create an IPv4 option'''
@@ -187,22 +191,23 @@ class IPv4Packet:
         if len(ip4_bytes) < 20:
             raise IncompleteIPv4HeaderException(ip4_bytes)
 
-        ver_ihl = tools.get_value_at(ip4_bytes, 1, 0)
+        # CHANGED: parse the fixed header with a single struct.unpack call
+        # instead of eleven get_value_at() calls
+        (ver_ihl, ip4_data['tos'], ip4_data['total_length'],
+         ip4_data['identification'], flags_fr_offset, ip4_data['ttl'],
+         ip4_data['protocol'], ip4_data['checksum'], src_addr,
+         dst_addr) = struct.unpack_from('!BBHHHBBH4s4s', ip4_bytes)
         ip4_data['version'] = ver_ihl >> 4
         ip4_data['ihl'] = ver_ihl & 0b1111
-        ip4_data['tos'] = tools.get_value_at(ip4_bytes, 1, 1)
-        ip4_data['total_length'] = tools.get_value_at(ip4_bytes, 2, 2)
-        ip4_data['identification'] = tools.get_value_at(ip4_bytes, 2, 4)
-        flags_fr_offset = tools.get_value_at(ip4_bytes, 2, 6)
         ip4_data['flags'] = flags_fr_offset >> 13
         ip4_data['frag_offset'] = flags_fr_offset & 0b1111111111111
-        ip4_data['ttl'] = tools.get_value_at(ip4_bytes, 1, 8)
-        ip4_data['protocol'] = tools.get_value_at(ip4_bytes, 1, 9)
-        ip4_data['checksum'] = tools.get_value_at(ip4_bytes, 2, 10)
-        ip4_data['src_addr'] = inet_ntoa(tools.get_bytes_at(ip4_bytes, \
-                                                               4, 12))
-        ip4_data['dst_addr'] = inet_ntoa(tools.get_bytes_at(ip4_bytes, \
-                                                               4, 16))
+        ip4_data['src_addr'] = inet_ntoa(src_addr)
+        ip4_data['dst_addr'] = inet_ntoa(dst_addr)
+        # CHANGED: validate IHL - values < 5 or beyond the data led to wrong
+        # slicing
+        if ip4_data['ihl'] < 5 or ip4_data['ihl'] * 4 > len(ip4_bytes):
+            raise InvalidHeaderValueException(
+                    'IPv4 IHL {}'.format(ip4_data['ihl']))
         ip4_data['options'] = []
         if ip4_data['ihl'] > 5:
             options = ip4_bytes[20:ip4_data['ihl']*4]
@@ -213,15 +218,41 @@ class IPv4Packet:
                     opt = {'option_type': options[index]}
                     ip4_data['options'].append(opt)
                     index += 1
+                    # CHANGED: end of option list - the rest is padding
+                    if opt['option_type'] == 0:
+                        break
                 else:
+                    # CHANGED: an option length < 2 caused an endless loop,
+                    # a missing length byte an IndexError
+                    if index + 1 >= len(options) or options[index+1] < 2:
+                        raise InvalidHeaderValueException(
+                                'malformed IPv4 option')
                     olength = int(options[index+1])
                     opt = {'option_type': int(options[index]),
                            'option_length': int(options[index+1]),
                            'option_data': options[index+2:index + olength]}
                     ip4_data['options'].append(opt)
                     index += olength
-        ip4_data['payload'] = ip4_bytes[ip4_data['ihl']*4:]
+        # CHANGED: strip Ethernet padding (frames are padded to 60 bytes).
+        # Before, the padding ended up in the payload of short packets and
+        # e.g. corrupted reassembled fragments or UDP payloads.
+        hdr_len = ip4_data['ihl'] * 4
+        if hdr_len <= ip4_data['total_length'] <= len(ip4_bytes):
+            ip4_data['payload'] = ip4_bytes[hdr_len:ip4_data['total_length']]
+        else:
+            ip4_data['payload'] = ip4_bytes[hdr_len:]
         return cls(ip4_data)
+
+
+    def verify_checksum(self):
+        '''
+        CHANGED: new method - verify the IPv4 header checksum of a received
+        packet
+        :returns: True if the header checksum is valid
+        '''
+        if self._checksum is None:
+            return True
+        return tools.calc_chksum(self.__header_bytes()) == 0xffff
 
 
     def get_dict(self):
@@ -265,7 +296,34 @@ class IPv4Packet:
             self._ihl = 5 + opt_hl
         self._total_length = self._ihl * 4 + len(self._payload)
         self._checksum = 0x0000
-        self._checksum = tools.calc_chksum(self.get_bytes()[0:self._ihl*4])
+        # CHANGED: only build the header instead of the whole packet incl.
+        # payload just to cut off the header again
+        self._checksum = tools.calc_chksum(self.__header_bytes())
+
+
+    def __header_bytes(self):
+        '''
+        CHANGED: new helper - return the IPv4 header (incl. options) as bytes
+        '''
+        ver_ihl = (self.version << 4) + self.ihl
+        flags_off = (self.flags << 13) + self.frag_offset
+
+        options = b''.join(opt.get_bytes() for opt in self.options)
+        # CHANGED: pad options to a multiple of 4 bytes. The old expression
+        # (len % 4) * b'\x00' added the wrong number of bytes (e.g. 3 bytes
+        # of options were padded with 3 instead of 1 byte), so the header
+        # length did not match the IHL calculated in update_ihl_len_cks().
+        options += (-len(options) % 4) * b'\x00'
+        # CHANGED: one struct.pack call instead of several to_bytes calls
+        try:
+            header = struct.pack('!BBHHHBBH4s4s', ver_ihl, self.tos,
+                                 self.total_length, self.identification,
+                                 flags_off, self.ttl, self.protocol,
+                                 self.checksum, inet_aton(self.src_addr),
+                                 inet_aton(self.dst_addr))
+        except struct.error as ex:
+            raise InvalidHeaderValueException(str(ex)) from ex
+        return header + options
 
 
     def get_bytes(self):
@@ -273,25 +331,7 @@ class IPv4Packet:
         Get IPv4 packet bytes
         :returns: byte representation of an IPv4 packet
         '''
-        ver_ihl = (self.version << 4) + self.ihl
-        flags_off = (self.flags << 13) + self.frag_offset
-
-        options = b''
-        for opt in self.options:
-            options += opt.get_bytes()
-        options += (len(options) % 4) * b'\x00'
-        return bytes(tools.to_bytes(ver_ihl, 1)
-                     + tools.to_bytes(self.tos, 1)
-                     + tools.to_bytes(self.total_length, 2)
-                     + tools.to_bytes(self.identification, 2)
-                     + tools.to_bytes(flags_off, 2)
-                     + tools.to_bytes(self.ttl, 1)
-                     + tools.to_bytes(self.protocol, 1)
-                     + tools.to_bytes(self.checksum, 2)
-                     + inet_aton(self.src_addr)
-                     + inet_aton(self.dst_addr)
-                     + options
-                     + self.payload)
+        return self.__header_bytes() + self.payload
 
 
     def encapsulate(self, frame):
@@ -366,6 +406,10 @@ class IPv4Packet:
         '''
         Getter IHL
         '''
+        # CHANGED: the options setter resets _ihl to None; calculate it again
+        # instead of returning None (get_bytes() failed with a TypeError)
+        if self._ihl is None:
+            self.update_ihl_len_cks()
         return self._ihl
 
 
@@ -714,11 +758,10 @@ class IPv4Packet:
         '''
         Returns a pseudo header for UDP and TCP checksum calculation
         '''
-        return bytes(inet_aton(self.src_addr)
-                     + inet_aton(self.dst_addr)
-                     + b'\x00'
-                     + tools.to_bytes(self.protocol, 1)
-                     + tools.to_bytes(len(self.payload), 2))
+        # CHANGED: struct.pack instead of several concatenations
+        return struct.pack('!4s4sBBH', inet_aton(self.src_addr),
+                           inet_aton(self.dst_addr), 0, self.protocol,
+                           len(self.payload))
 
 
     def __set_payload(self, payload):
@@ -904,9 +947,12 @@ class IPv4Handler(eth.EthernetHandler):
         offset_list.sort(key=lambda item: item[0])
         expected_index = 0
         for item in offset_list:
-            if item[0] != expected_index:
+            # CHANGED: tolerate duplicate/overlapping fragments (offset lower
+            # than expected) instead of reporting an incomplete packet
+            if item[0] > expected_index:
                 return False
-            expected_index += item[1] / 8
+            # CHANGED: integer division (was a float)
+            expected_index = max(expected_index, item[0] + item[1] // 8)
         return True
 
 
@@ -928,63 +974,115 @@ class IPv4Handler(eth.EthernetHandler):
             return None
 
         # frame_type != 4 -> don't process frames that we have sent
-        if frame_type != 4 and frame is not None:
-            ip4_pk = IPv4Packet.from_frame(frame)
+        if frame_type == 4:
+            return None
 
-            if not promisc:
-                if self.local_ip is not None and \
-                   self.local_ip != ip4_pk.dst_addr:
-                    return None
-
+        # CHANGED: cheap pre-filter on the raw header bytes. Most frames on
+        # an interface do not belong to us; parsing them completely (incl.
+        # option parsing and address validation) only to drop them afterwards
+        # was a waste of CPU time.
+        raw = frame.payload
+        if len(raw) < 20 or raw[0] >> 4 != 4 or raw[9] != self._protocol:
+            return None
+        try:
+            if not promisc and self.local_ip is not None and \
+               raw[16:20] != inet_aton(self.local_ip):
+                return None
             if self.remote_ip is not None and \
-               self.remote_ip != ip4_pk.src_addr:
+               raw[12:16] != inet_aton(self.remote_ip):
+                return None
+        except OSError:
+            # invalid address configured - fall back to the full comparison
+            pass
+
+        # CHANGED: malformed packets raised exceptions in the middle of the
+        # TCP state machine; they are now dropped (or raised on request)
+        try:
+            ip4_pk = IPv4Packet.from_frame(frame)
+        except (IncompleteIPv4HeaderException, InvalidHeaderValueException,
+                InvalidIPv4AddrException, IndexError, ValueError,
+                struct.error) as ex:
+            if pass_on_error:
+                return None
+            raise ex
+
+        # CHANGED: the IPv4 header checksum was never verified
+        if not ip4_pk.verify_checksum():
+            return None
+
+        if not promisc:
+            if self.local_ip is not None and \
+               self.local_ip != ip4_pk.dst_addr:
                 return None
 
-            if ip4_pk.protocol != self._protocol:
-                return None
+        if self.remote_ip is not None and \
+           self.remote_ip != ip4_pk.src_addr:
+            return None
 
-            frag_entry = self._frag_list.get(ip4_pk.identification, None)
-            if frag_entry is None:
+        if ip4_pk.protocol != self._protocol:
+            return None
 
-                # First check if this is a fragment; if not return packet
-                if ip4_pk.mf_flag == 0 and ip4_pk.frag_offset == 0:
-                    return ip4_pk
+        # CHANGED: Unfragmented packets are returned immediately. Before, an
+        # unfragmented packet whose identification happened to match a
+        # pending reassembly was merged into that reassembly.
+        if ip4_pk.mf_flag == 0 and ip4_pk.frag_offset == 0:
+            return ip4_pk
 
-                new_pk = ip4_pk
-                new_pk.payload = b'\x00' * ip4_pk.frag_offset * 8 \
-                                 + ip4_pk.payload
+        # CHANGED: RFC 791 identifies fragments by (src, dst, protocol, id),
+        # not by the identification alone
+        frag_key = (ip4_pk.src_addr, ip4_pk.dst_addr, ip4_pk.protocol,
+                    ip4_pk.identification)
+        self.__expire_fragments()
+        frag_len = ip4_pk.total_length - ip4_pk.ihl * 4
+        frag_entry = self._frag_list.get(frag_key, None)
+        if frag_entry is None:
+            new_pk = ip4_pk
+            new_pk.payload = b'\x00' * ip4_pk.frag_offset * 8 \
+                             + ip4_pk.payload
 
-                self._frag_list[ip4_pk.identification] = {
-                            'written': [(ip4_pk.frag_offset,
-                                         ip4_pk.total_length - ip4_pk.ihl * 4)],
-                            'last_frag_rcvd': ip4_pk.mf_flag == 0,
-                            'packet': new_pk
-                        }
-                return None
-            if len(frag_entry['packet'].payload) > ip4_pk.frag_offset * 8:
-                frag_entry['packet'].payload = tools.set_bytes_at(
-                        frag_entry['packet'].payload,
-                        ip4_pk.payload,
-                        ip4_pk.frag_offset * 8)
-            else:
-                add_payload = b'\x00' * (ip4_pk.frag_offset * 8 \
-                        - len(frag_entry['packet'].payload)) \
-                        + ip4_pk.payload
-                frag_entry['packet'].payload += add_payload
+            self._frag_list[frag_key] = {
+                        'written': [(ip4_pk.frag_offset, frag_len)],
+                        'last_frag_rcvd': ip4_pk.mf_flag == 0,
+                        'packet': new_pk,
+                        'time': monotonic()
+                    }
+            return None
 
-            frag_entry['written'].append((ip4_pk.frag_offset,
-                    ip4_pk.total_length - ip4_pk.ihl * 4))
+        offset = ip4_pk.frag_offset * 8
+        old_payload = frag_entry['packet'].payload
+        # CHANGED: slicing works for fragments that lie inside, overlap the end
+        # of or follow the data received so far (set_bytes_at() raised an
+        # exception for overlapping fragments)
+        if len(old_payload) < offset:
+            old_payload += b'\x00' * (offset - len(old_payload))
+        frag_entry['packet'].payload = old_payload[:offset] + \
+                ip4_pk.payload + old_payload[offset + len(ip4_pk.payload):]
 
-            if ip4_pk.mf_flag == 0:
-                frag_entry['last_frag_rcvd'] = True
+        frag_entry['written'].append((ip4_pk.frag_offset, frag_len))
 
-            self._frag_list[ip4_pk.identification] = frag_entry
+        if ip4_pk.mf_flag == 0:
+            frag_entry['last_frag_rcvd'] = True
 
-            if frag_entry['last_frag_rcvd']:
-                if self.__packet_complete(ip4_pk.identification):
-                    new_pk = frag_entry['packet']
-                    new_pk.flags = 0
-                    new_pk.total_length = len(new_pk.payload) + new_pk.ihl * 4
-                    del self._frag_list[ip4_pk.identification]
-                    return new_pk
+        if frag_entry['last_frag_rcvd']:
+            if self.__packet_complete(frag_key):
+                new_pk = frag_entry['packet']
+                new_pk.flags = 0
+                # CHANGED: the first fragment received is not necessarily
+                # the one with offset 0
+                new_pk.frag_offset = 0
+                new_pk.total_length = len(new_pk.payload) + new_pk.ihl * 4
+                del self._frag_list[frag_key]
+                return new_pk
         return None
+
+
+    def __expire_fragments(self):
+        '''
+        CHANGED: new helper - discard incomplete reassemblies after
+        FRAG_TIMEOUT seconds. Before, lost fragments stayed in memory forever.
+        '''
+        now = monotonic()
+        expired = [key for key, entry in self._frag_list.items()
+                   if now - entry['time'] > FRAG_TIMEOUT]
+        for key in expired:
+            del self._frag_list[key]

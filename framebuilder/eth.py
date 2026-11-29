@@ -1,20 +1,26 @@
 '''Module for layer 2 functions'''
 
+import errno
+import socket as _socket
 import struct
-import sys
 from time import sleep
 from framebuilder.tools import to_bytes, ipv4_addr_encode, \
                                is_valid_mac_address, \
                                get_bytes_at, get_value_at, \
                                is_valid_ipv4_address, \
                                format_mac_addr, get_mac_addr, create_socket, \
-                               get_mtu, get_mac_for_dst_ip, set_neigh
+                               get_mtu, get_mac_for_dst_ip, set_neigh, \
+                               TP_STATUS_CSUMNOTREADY, TP_STATUS_VLAN_VALID, \
+                               TP_STATUS_VLAN_TPID_VALID, SOL_PACKET, \
+                               PACKET_AUXDATA
 
 from framebuilder.errors import InvalidMACAddrException, \
+                                InvalidInterfaceException, \
                                 InvalidIPv4AddrException, \
                                 IncompleteFrameHeaderException, \
                                 MTUExceededException, \
-                                FailedMACQueryException
+                                FailedMACQueryException, \
+                                SocketSendException
 
 from framebuilder.defs import get_protocol_str
 
@@ -187,11 +193,16 @@ class Frame:
         '''
         create Frame object from bytes
         '''
+        # CHANGED: reject truncated frames instead of producing garbage
+        if len(frame_bytes) < 14:
+            raise IncompleteFrameHeaderException()
         frame_data = {}
         frame_data['src_addr'] = get_bytes_at(frame_bytes, 6, 6).hex()
         frame_data['dst_addr'] = get_bytes_at(frame_bytes, 6, 0).hex()
         frame_data['ether_type'] = get_value_at(frame_bytes, 2, 12)
         if frame_data['ether_type'] == 0x8100:
+            if len(frame_bytes) < 18:
+                raise IncompleteFrameHeaderException()
             vlan_tag = VlanTag.from_bytes(get_bytes_at(frame_bytes, 4, 12))
             frame_data['vlan_tag'] = vlan_tag.get_dict()
             frame_data['ether_type'] = get_value_at(frame_bytes, 2, 16)
@@ -344,12 +355,21 @@ class Frame:
         '''
         if len(self._payload) > mtu:
             raise MTUExceededException('{} Bytes'.format(len(self.payload)))
-        frame_data = struct.pack('!{}s'.format(len(self.get_bytes())),
-                                 self.get_bytes())
+        # CHANGED: the frame was built twice and copied once more by
+        # struct.pack() without any effect
+        frame_data = self.get_bytes()
         try:
             return socket.send(frame_data)
-        except OSError:
+        # CHANGED: Only transient errors (full send buffer, interrupted
+        # system call) are mapped to "0 bytes sent" so that the caller can
+        # retry. All other errors (interface down, socket closed, ...) were
+        # silently swallowed before and are now raised.
+        except (BlockingIOError, InterruptedError, _socket.timeout):
             return 0
+        except OSError as ex:
+            if ex.errno in (errno.ENOBUFS, errno.ENOMEM, errno.EAGAIN):
+                return 0
+            raise SocketSendException(ex.strerror or str(ex)) from ex
 
 
 class ArpMessage(Frame):
@@ -595,26 +615,49 @@ class EthernetHandler:
         :param t_out: <float> set socket timeout in seconds
         '''
 
+        # CHANGED: set before anything can fail, so that __del__ works on
+        # partially initialized objects
+        self._socket = None
         self._interface = interface
         self._mtu = mtu
         self._vlan_tag = vlan_tag
+        # CHANGED: True if the checksums of the last received frame have not
+        # been calculated yet (checksum offloading, see receive())
+        self.rx_csum_not_ready = False
 
         if local_mac is not None:
             if not is_valid_mac_address(local_mac):
-                raise InvalidMACAddrException
+                raise InvalidMACAddrException(local_mac)
         else:
             local_mac = get_mac_addr(self.interface)
+            if local_mac is None:
+                raise InvalidInterfaceException(str(interface))
 
-        self._local_mac = local_mac
+        # CHANGED: normalize to the lower case, colon separated format that
+        # Frame.src_addr/dst_addr return; otherwise upper case or colon-less
+        # addresses never matched in receive()
+        self._local_mac = format_mac_addr(local_mac.lower())
 
         if remote_mac is not None:
             if not is_valid_mac_address(remote_mac):
-                raise InvalidMACAddrException
+                raise InvalidMACAddrException(remote_mac)
+            remote_mac = format_mac_addr(remote_mac.lower())
         self._remote_mac = remote_mac
 
         self._ether_type = ether_type
-        self._socket = create_socket(interface, blocking=block,
-                                     timeout_sec=t_out)
+        # CHANGED: bind the socket to the ethertype if one is given (and no
+        # VLAN is used). The kernel then only delivers matching frames instead
+        # of every frame on the interface (ETH_P_ALL), which saves a lot of
+        # parsing work in Python.
+        proto_id = 3
+        if ether_type is not None and vlan_tag is None:
+            proto_id = ether_type
+        self._socket = create_socket(interface, proto_id=proto_id,
+                                     blocking=block, timeout_sec=t_out)
+        try:
+            self._auxdata_size = _socket.CMSG_SPACE(20)
+        except AttributeError:  # pragma: no cover
+            self._auxdata_size = 0
 
 
     def __init_frame(self, packet):
@@ -631,7 +674,11 @@ class EthernetHandler:
                     break
                 except FailedMACQueryException as e:
                     # set an invalid ARP cache entry and try to update it
-                    set_neigh(self._interface, packet.dst_addr)
+                    # CHANGED: needs CAP_NET_ADMIN - not fatal if it fails
+                    try:
+                        set_neigh(self._interface, packet.dst_addr)
+                    except Exception:  # pylint: disable=broad-except
+                        pass
                     if num_try < max_try - 1:
                         arp_data = {
                             'operation': 1,
@@ -646,8 +693,9 @@ class EthernetHandler:
                         arp_msg.send(self._socket, self._mtu)
                         sleep(0.2)
                     else:
-                        print(str(e))
-                        sys.exit(1)
+                        # CHANGED: a library must not terminate the whole
+                        # program with sys.exit(); raise the exception instead
+                        raise e
 
         if self._ether_type is None:
             self._ether_type = 0x0800
@@ -662,7 +710,12 @@ class EthernetHandler:
         '''
         Make sure to close socket when instance is deleted
         '''
-        self._socket.close()
+        # CHANGED: __del__ also runs if __init__ failed before the socket was
+        # created; this raised an AttributeError
+        sock = getattr(self, '_socket', None)
+        if sock is not None:
+            sock.close()
+            self._socket = None
 
 
     def __get_interface(self):
@@ -691,9 +744,9 @@ class EthernetHandler:
         Setter for local_mac
         '''
         if is_valid_mac_address(local_mac):
-            self._local_mac = local_mac
+            self._local_mac = format_mac_addr(local_mac.lower())
         else:
-            raise InvalidMACAddrException
+            raise InvalidMACAddrException(local_mac)
 
     def __del_local_mac(self):
         '''
@@ -715,9 +768,9 @@ class EthernetHandler:
         Setter for remote_mac
         '''
         if is_valid_mac_address(remote_mac):
-            self._remote_mac = remote_mac
+            self._remote_mac = format_mac_addr(remote_mac.lower())
         else:
-            raise InvalidMACAddrException
+            raise InvalidMACAddrException(remote_mac)
 
     def __del_remote_mac(self):
         '''
@@ -773,32 +826,86 @@ class EthernetHandler:
         :promisc: <bool> receive frames that are not for us
         '''
         try:
-            frame_bytes, addr_info = self._socket.recvfrom(65535)
-            frame_type = addr_info[2]
-            frame = Frame.from_bytes(frame_bytes)
-
-            if not promisc:
-                if self.local_mac is not None and \
-                   self.local_mac != frame.dst_addr:
-                    return None, frame_type
-
-            if not promisc:
-                if self.remote_mac is not None and \
-                   self.remote_mac != frame.src_addr:
-                    return None, frame_type
-
-            if self._ether_type is not None and \
-               self._ether_type != frame.ether_type:
-                return None, frame_type
-
-            if frame.vlan_tag is None and self._vlan_tag is None:
-                return frame, frame_type
-
-            if self._vlan_tag is not None and frame.vlan_tag is not None:
-                if frame.vlan_tag.vlan_id == self._vlan_tag.vlan_id:
-                    return frame, frame_type
-            return None, -1
-        except Exception as ex:
+            frame_bytes, addr_info = self.__recv_frame()
+        # CHANGED: only socket related errors are passed on; the former
+        # 'except Exception' also hid programming errors
+        except (OSError, _socket.timeout) as ex:
             if pass_on_error:
                 return None, -1
             raise ex
+        if frame_bytes is None:
+            return None, -1
+
+        frame_type = addr_info[2]
+        # CHANGED: frames we sent ourselves (PACKET_OUTGOING) can never match
+        # in non-promiscuous mode - drop them before parsing
+        if not promisc and frame_type == _socket.PACKET_OUTGOING:
+            return None, frame_type
+
+        try:
+            frame = Frame.from_bytes(frame_bytes)
+        except (IncompleteFrameHeaderException, InvalidMACAddrException,
+                IndexError, ValueError) as ex:
+            if pass_on_error:
+                return None, -1
+            raise ex
+
+        if not promisc:
+            if self.local_mac is not None and \
+               self.local_mac != frame.dst_addr:
+                return None, frame_type
+
+        if not promisc:
+            if self.remote_mac is not None and \
+               self.remote_mac != frame.src_addr:
+                return None, frame_type
+
+        if self._ether_type is not None and \
+           self._ether_type != frame.ether_type:
+            return None, frame_type
+
+        if frame.vlan_tag is None and self._vlan_tag is None:
+            return frame, frame_type
+
+        if self._vlan_tag is not None and frame.vlan_tag is not None:
+            if frame.vlan_tag.vlan_id == self._vlan_tag.vlan_id:
+                return frame, frame_type
+        return None, -1
+
+
+    def __recv_frame(self):
+        '''
+        CHANGED: receive one frame using recvmsg() and evaluate the
+        PACKET_AUXDATA control message (struct tpacket_auxdata):
+
+            __u32 tp_status; __u32 tp_len; __u32 tp_snaplen;
+            __u16 tp_mac; __u16 tp_net; __u16 tp_vlan_tci; __u16 tp_vlan_tpid;
+
+        - TP_STATUS_CSUMNOTREADY: the frame was sent by a local process and
+          its layer 4 checksum has not been calculated yet (offloading).
+          Such frames would fail the checksum verification, so this is
+          stored in self.rx_csum_not_ready.
+        - TP_STATUS_VLAN_VALID: the NIC/driver stripped the VLAN tag; it is
+          re-inserted so that the VLAN handling in Frame works as intended.
+
+        :returns: (frame_bytes, address info)
+        '''
+        self.rx_csum_not_ready = False
+        if self._auxdata_size == 0:
+            return self._socket.recvfrom(65535)
+        frame_bytes, ancdata, _flags, addr_info = self._socket.recvmsg(
+                65535, self._auxdata_size)
+        for level, ctype, cdata in ancdata:
+            if level != SOL_PACKET or ctype != PACKET_AUXDATA or \
+                    len(cdata) < 20:
+                continue
+            status, _, _, _, _, tci, tpid = struct.unpack('IIIHHHH',
+                                                          cdata[:20])
+            if status & TP_STATUS_CSUMNOTREADY:
+                self.rx_csum_not_ready = True
+            if status & TP_STATUS_VLAN_VALID and len(frame_bytes) >= 12:
+                if not status & TP_STATUS_VLAN_TPID_VALID or tpid == 0:
+                    tpid = 0x8100
+                frame_bytes = frame_bytes[:12] + struct.pack('!HH', tpid, tci) \
+                              + frame_bytes[12:]
+        return frame_bytes, addr_info

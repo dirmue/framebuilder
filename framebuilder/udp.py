@@ -1,6 +1,7 @@
 '''Module for UDP functions used by framebuilder'''
 
-from framebuilder import tools, layer4
+import struct
+from framebuilder import tools, layer4, errors as err
 
 
 class UDPDatagram(layer4.Base):
@@ -40,12 +41,10 @@ class UDPDatagram(layer4.Base):
         self._length = udp_data.get('length', 0)
 
         proto = udp_data.get('layer3_proto', 0x0800)
-        if proto == 0x0800:
-            # IPv4 pseudo header
-            pseudo_header = udp_data.get('pseudo_header', None)
-        elif self._layer3_proto == 0x86dd:
-            # IPv6 pseudo header
-            pseudo_header = udp_data.get('pseudo_header', None)
+        # CHANGED: the old code accessed self._layer3_proto before it existed
+        # (AttributeError) and left pseudo_header undefined for unknown
+        # protocols (UnboundLocalError)
+        pseudo_header = udp_data.get('pseudo_header', None)
         super().__init__(
             udp_data.get('src_port', 0),
             udp_data.get('dst_port', 0),
@@ -61,12 +60,20 @@ class UDPDatagram(layer4.Base):
         '''
         Create UDPDatagram object from bytes
         '''
+        # CHANGED: reject truncated datagrams with a clear exception
+        if len(udp_bytes) < 8:
+            raise err.InvalidHeaderValueException(
+                    'UDP header too short ({} bytes)'.format(len(udp_bytes)))
         udp_data = {}
         udp_data['src_port'] = tools.get_value_at(udp_bytes, 2, 0)
         udp_data['dst_port'] = tools.get_value_at(udp_bytes, 2, 2)
         udp_data['length'] = tools.get_value_at(udp_bytes, 2, 4)
         udp_data['checksum'] = tools.get_value_at(udp_bytes, 2, 6)
-        udp_data['payload'] = udp_bytes[8:]
+        # CHANGED: honour the length field (strips trailing padding)
+        if 8 <= udp_data['length'] <= len(udp_bytes):
+            udp_data['payload'] = udp_bytes[8:udp_data['length']]
+        else:
+            udp_data['payload'] = udp_bytes[8:]
         return cls(udp_data)
 
 
@@ -76,8 +83,20 @@ class UDPDatagram(layer4.Base):
         Create UDP datagram object from layer 3 packet payload
         '''
         dgram = cls.from_bytes(packet.payload)
-        dgram.create_pseudo_header(packet)
+        # CHANGED: keep the received checksum for verification
+        dgram.create_pseudo_header(packet, keep_checksum=True)
         return dgram
+
+
+    def verify_checksum(self):
+        '''
+        Verify UDP checksum
+        CHANGED: a checksum of 0 means "no checksum" for UDP over IPv4
+        (RFC 768) and must not be treated as invalid
+        '''
+        if self._layer3_proto == 0x0800 and self._checksum == 0:
+            return True
+        return super().verify_checksum()
 
 
     def info(self):
@@ -115,11 +134,17 @@ class UDPDatagram(layer4.Base):
         '''
         Return UDP datagram as bytes
         '''
-        return bytes(tools.to_bytes(self.src_port, 2) +
-                     tools.to_bytes(self.dst_port, 2) +
-                     tools.to_bytes(self.length, 2) +
-                     tools.to_bytes(self.checksum, 2) +
-                     self.payload)
+        # CHANGED: one struct.pack call instead of four to_bytes calls
+        # CHANGED: use 0 if no checksum can be calculated (no pseudo header)
+        checksum = self.checksum
+        if checksum is None:
+            checksum = 0
+        try:
+            header = struct.pack('!HHHH', self.src_port, self.dst_port,
+                                 self.length, checksum)
+        except struct.error as ex:
+            raise err.InvalidHeaderValueException(str(ex)) from ex
+        return header + self.payload
 
 
     def __get_length(self):
