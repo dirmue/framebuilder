@@ -4,7 +4,8 @@ Module for ICMP functions used by framebuilder
 
 from socket import inet_ntoa
 from framebuilder.tools import to_bytes, calc_chksum, get_value_at, \
-                               ipv4_addr_encode
+                               get_bytes_at, ipv4_addr_encode
+from framebuilder.errors import InvalidHeaderValueException
 
 class ICMPv4Message():
     '''
@@ -54,7 +55,9 @@ class ICMPv4Message():
                     return ICMPDestinationUnreachable(hdr_data)
 
                 if hdr_data['type'] == 5:
-                    gw_addr = get_value_at(hdr_bytes, 4, 4)
+                    # CHANGED: inet_ntoa() needs bytes, get_value_at()
+                    # returned an int (TypeError -> redirects never parsed)
+                    gw_addr = get_bytes_at(hdr_bytes, 4, 4)
                     hdr_data['gateway_ip'] = inet_ntoa(gw_addr)
                     hdr_data['data'] = hdr_bytes[8:]
                     return ICMPRedirect(hdr_data)
@@ -76,8 +79,12 @@ class ICMPv4Message():
                 #...or a generic (i.e. unknown) one
                 hdr_data['payload'] = hdr_bytes[4:]
             return cls(hdr_data)
-        except:
-            print('Failed to extract ICMP header data')
+        # CHANGED: the bare 'except:' also swallowed KeyboardInterrupt and
+        # programming errors, printed a message and returned None. Parsing
+        # errors are now raised as InvalidHeaderValueException.
+        except (IndexError, ValueError, TypeError, OSError) as ex:
+            raise InvalidHeaderValueException(
+                    'Failed to extract ICMP header data: {}'.format(ex)) from ex
 
 
     @classmethod
@@ -826,7 +833,9 @@ class ICMPRedirect(ICMPv4Message):
         self._gateway_ip = data.get('gateway_ip', '0.0.0.0')
         self._data = data.get('data', b'')
 
-        self.payload = ipv4_addr_encode(self._gateway_ip) + \
+        # CHANGED: ipv4_addr_encode() returns a hex *string*; concatenating
+        # it with bytes raised a TypeError (also in the setters below)
+        self.payload = bytes.fromhex(ipv4_addr_encode(self._gateway_ip)) + \
                        self._data
 
 
@@ -873,7 +882,7 @@ class ICMPRedirect(ICMPv4Message):
         Setter for data
         '''
         self._data = data
-        self.payload = ipv4_addr_encode(self._gateway_ip) + \
+        self.payload = bytes.fromhex(ipv4_addr_encode(self._gateway_ip)) + \
                        self._data
 
     data = property(__get_data, __set_data)
@@ -891,7 +900,7 @@ class ICMPRedirect(ICMPv4Message):
         Setter for gateway IP address
         '''
         self._gateway_ip = gateway_ip
-        self.payload = ipv4_addr_encode(self._gateway_ip) + \
+        self.payload = bytes.fromhex(ipv4_addr_encode(self._gateway_ip)) + \
                        self._data
 
     gateway_ip = property(__get_gateway_ip, __set_gateway_ip)

@@ -1,5 +1,6 @@
 '''Module for TCP functions'''
 
+import struct
 from time import time_ns
 from framebuilder import tools, errors as err, layer4, ipv4
 
@@ -164,12 +165,9 @@ class TCPSegment(layer4.Base):
                 self._options.append(next_option)
 
         proto = tcp_data.get('layer3_proto', 0x0800)
-        if proto == 0x0800:
-            # IPv4 pseudo header
-            pseudo_header = tcp_data.get('pseudo_header', None)
-        elif proto == 0x86dd:
-            # IPv6 pseudo header
-            pseudo_header = tcp_data.get('pseudo_header', None)
+        # CHANGED: pseudo_header was undefined (UnboundLocalError) for layer 3
+        # protocols other than IPv4/IPv6; both branches were identical anyway
+        pseudo_header = tcp_data.get('pseudo_header', None)
         super().__init__(
             tcp_data.get('src_port', 0),
             tcp_data.get('dst_port', 0),
@@ -187,15 +185,21 @@ class TCPSegment(layer4.Base):
         '''
         tcp_data = {}
 
-        tcp_data['src_port'] = tools.get_value_at(tcp_bytes, 2, 0)
-        tcp_data['dst_port'] = tools.get_value_at(tcp_bytes, 2, 2)
-        tcp_data['seq_nr'] = tools.get_value_at(tcp_bytes, 4, 4)
-        tcp_data['ack_nr'] = tools.get_value_at(tcp_bytes, 4, 8)
-        tcp_data['data_offset'] = tools.get_value_at(tcp_bytes, 1, 12) >> 4
-        tcp_data['flags'] = tools.get_value_at(tcp_bytes, 1, 13)
-        tcp_data['window'] = tools.get_value_at(tcp_bytes, 2, 14)
-        tcp_data['checksum'] = tools.get_value_at(tcp_bytes, 2, 16)
-        tcp_data['urg_ptr'] = tools.get_value_at(tcp_bytes, 2, 18)
+        # CHANGED: reject truncated segments with a clear exception
+        if len(tcp_bytes) < 20:
+            raise err.InvalidHeaderValueException(
+                    'TCP header too short ({} bytes)'.format(len(tcp_bytes)))
+        # CHANGED: one struct.unpack call instead of nine get_value_at() calls
+        (tcp_data['src_port'], tcp_data['dst_port'], tcp_data['seq_nr'],
+         tcp_data['ack_nr'], offset_byte, tcp_data['flags'],
+         tcp_data['window'], tcp_data['checksum'],
+         tcp_data['urg_ptr']) = struct.unpack_from('!HHIIBBHHH', tcp_bytes)
+        tcp_data['data_offset'] = offset_byte >> 4
+        # CHANGED: validate the data offset
+        if tcp_data['data_offset'] < 5 or \
+                tcp_data['data_offset'] * 4 > len(tcp_bytes):
+            raise err.InvalidHeaderValueException(
+                    'TCP data offset {}'.format(tcp_data['data_offset']))
         tcp_data['options'] = []
         if tcp_data['data_offset'] > 5:
             options = tcp_bytes[20:(tcp_data['data_offset'])*4]
@@ -207,6 +211,13 @@ class TCPSegment(layer4.Base):
                     tcp_data['options'].append(opt)
                     index += 1
                 else:
+                    # CHANGED: an option length < 2 led to an endless loop
+                    # (index never advanced), a missing length byte to an
+                    # IndexError. Both can be triggered by a single crafted
+                    # packet from the network.
+                    if index + 1 >= len(options) or options[index+1] < 2:
+                        raise err.InvalidHeaderValueException(
+                                'malformed TCP option')
                     olength = int(options[index+1])
                     opt = {'kind': int(options[index]),
                            'length': int(options[index+1]),
@@ -225,7 +236,9 @@ class TCPSegment(layer4.Base):
         # strip ethernet padding
         packet.payload = packet.payload[0:packet.total_length - packet.ihl * 4]
         segment = cls.from_bytes(packet.payload)
-        segment.create_pseudo_header(packet)
+        # CHANGED: keep the received checksum, otherwise verify_checksum()
+        # compares against a freshly calculated one and always succeeds
+        segment.create_pseudo_header(packet, keep_checksum=True)
         return segment
 
 
@@ -256,20 +269,22 @@ class TCPSegment(layer4.Base):
         '''
         Return segment data as bytes
         '''
-        opt_bytes = b''
-        for opt in self.options:
-            opt_bytes += opt.get_bytes()
-        return bytes(tools.to_bytes(self.src_port, 2) +
-                     tools.to_bytes(self.dst_port, 2) +
-                     tools.to_bytes(self.seq_nr, 4) +
-                     tools.to_bytes(self.ack_nr, 4) +
-                     tools.to_bytes(self.data_offset << 4, 1) +
-                     tools.to_bytes(self.flags, 1) +
-                     tools.to_bytes(self.window, 2) +
-                     tools.to_bytes(self.checksum, 2) +
-                     tools.to_bytes(self.urg_ptr, 2) +
-                     opt_bytes +
-                     self.payload)
+        opt_bytes = b''.join(opt.get_bytes() for opt in self.options)
+        # CHANGED: one struct.pack call instead of nine to_bytes() calls;
+        # out of range values raise InvalidHeaderValueException
+        # CHANGED: without pseudo header no checksum can be calculated; use 0
+        # instead of failing (e.g. for printing a segment)
+        checksum = self.checksum
+        if checksum is None:
+            checksum = 0
+        try:
+            header = struct.pack('!HHIIBBHHH', self.src_port, self.dst_port,
+                                 self.seq_nr, self.ack_nr,
+                                 self.data_offset << 4, self.flags,
+                                 self.window, checksum, self.urg_ptr)
+        except struct.error as ex:
+            raise err.InvalidHeaderValueException(str(ex)) from ex
+        return header + opt_bytes + self.payload
 
 
     def get_flag_str(self):
@@ -820,7 +835,9 @@ class TCPSegment(layer4.Base):
 
         self.add_tcp_noop_option()
         self.add_tcp_noop_option()
-        self.data_offset += (o_length + 2) / 4
+        # CHANGED: integer division - '/' produced a float data offset, which
+        # made get_bytes() fail
+        self.data_offset += (o_length + 2) // 4
         if self.data_offset > 15:
             raise err.MaxTCPHeaderSizeExceeded('Data offset greater than 16')
         self.options.append(opt)
@@ -920,6 +937,28 @@ class TCPHandler(ipv4.IPv4Handler):
 
     MAX_RWIN = 65535
 
+    # CHANGED: maximum number of retransmissions of one segment before the
+    # connection is aborted (was a magic number in __process_rtx_queue)
+    MAX_RETRIES = 6
+
+    # CHANGED: upper bound for the retransmission timeout (RFC 6298, 2.5)
+    MAX_RTO = 60 * 10**9
+
+    # CHANGED: lower bound for the retransmission timeout in ns (was a magic
+    # number). RFC 6298 (2.4) recommends 1 s; Linux uses 200 ms. With small
+    # RTTs every timeout costs ~1 s, so lowering this value (at your own
+    # responsibility) improves throughput on lossy links considerably.
+    MIN_RTO = 10**9
+
+    # CHANGED: how long close() waits in FIN-WAIT-2 for the peer's FIN
+    # (seconds; Linux uses 60 s as well, see tcp_fin_timeout)
+    FIN_WAIT_2_TIMEOUT = 60
+
+    # CHANGED: loss recovery states (see __process_segment)
+    REC_NONE = 0
+    REC_FAST = 1    # fast retransmit / fast recovery (RFC 5681, RFC 6582)
+    REC_LOSS = 2    # after a retransmission timeout
+
     def __init__(self, interface, local_port=None, remote_ip=None, block=0,
                  t_out=3.0, debug=False):
         '''
@@ -943,6 +982,10 @@ class TCPHandler(ipv4.IPv4Handler):
                                     +RCV.WND
         '''
         self.debug = debug
+        # CHANGED: remember whether iptables rules have been installed, so
+        # that only existing rules are removed again (see __unhide)
+        self._hidden_out = False
+        self._hidden_in = False
         self._interface = interface
         self._local_port = local_port
         self._remote_port = None
@@ -969,7 +1012,7 @@ class TCPHandler(ipv4.IPv4Handler):
         self._in_flight = 0
 
         # initial retransmission timeout 1s
-        self._rto = 10**9
+        self._rto = self.MIN_RTO
 
         self._send_buffer = bytearray()
         self._recv_buffer = bytearray()
@@ -1011,6 +1054,10 @@ class TCPHandler(ipv4.IPv4Handler):
 
         super().__init__(interface, remote_ip, block=0, t_out=t_out, proto=6)
 
+        # CHANGED: clear error if the MTU of the interface cannot be determined
+        if self.mtu is None:
+            raise err.InvalidInterfaceException(
+                    'cannot determine MTU of {}'.format(self.interface))
         self._mss = self.mtu - 40
 
         # receive window
@@ -1019,6 +1066,10 @@ class TCPHandler(ipv4.IPv4Handler):
 
         # remote receive window
         self._rem_rwnd = 0
+
+        # CHANGED: largest receive window ever announced by the peer (needed
+        # for sender side silly window syndrome avoidance)
+        self._max_rem_rwnd = 0
 
         # send window size (start with 1 MSS)
         self._snd_wnd = self._mss
@@ -1038,6 +1089,13 @@ class TCPHandler(ipv4.IPv4Handler):
         # duplicate ACK counter
         self._dup_ack_cnt = 0
 
+        # CHANGED: loss recovery state and the highest sequence number sent
+        # when recovery was entered ("recover" in RFC 6582)
+        self._recovery = self.REC_NONE
+        self._recover = self._iss
+        # SND.UNA at the last cleanup of the retransmission queue
+        self._rtx_una = self._iss
+
         # debug
         self.send_cnt = 0
         self.recv_cnt = 0
@@ -1047,10 +1105,28 @@ class TCPHandler(ipv4.IPv4Handler):
         '''
         Remove iptables rules
         '''
-        tools.unhide_from_kernel(self.interface, self.remote_ip,
-                self.remote_port)
-        tools.unhide_from_krnl_in(self.interface, self.local_ip,
-                self.local_port)
+        # CHANGED: only remove rules that have actually been added (the old
+        # code ran iptables with 'None' as port/address for every handler)
+        # and close the socket of the parent class, which was never done
+        # because super().__del__() was not called
+        try:
+            self.__unhide()
+        finally:
+            super().__del__()
+
+
+    def __unhide(self):
+        '''
+        CHANGED: remove the iptables rules installed by open() or listen()
+        '''
+        if getattr(self, '_hidden_out', False):
+            tools.unhide_from_kernel(self.interface, self.remote_ip,
+                    self.remote_port)
+            self._hidden_out = False
+        if getattr(self, '_hidden_in', False):
+            tools.unhide_from_krnl_in(self.interface, self.local_ip,
+                    self.local_port)
+            self._hidden_in = False
 
 
     def info(self):
@@ -1139,8 +1215,8 @@ class TCPHandler(ipv4.IPv4Handler):
             tools.print_rgb('LISTEN on interface {} port {}'.format(
                 interface, local_port),
                 rgb=(127, 127, 127), bold=True)
-        tools.hide_from_krnl_in(handler.interface, handler.local_ip,
-                handler.local_port)
+        handler._hidden_in = tools.hide_from_krnl_in(handler.interface,
+                handler.local_ip, handler.local_port)
         while True:
             handler.receive_segment()
             if handler.state == cls.ESTABLISHED:
@@ -1164,7 +1240,8 @@ class TCPHandler(ipv4.IPv4Handler):
             self.local_port = tools.get_local_tcp_port()
         self.remote_ip = remote_ip
         self.remote_port = remote_port
-        tools.hide_from_kernel(self.interface, self.remote_ip, self.remote_port)
+        self._hidden_out = tools.hide_from_kernel(self.interface,
+                self.remote_ip, self.remote_port)
 
         segment = TCPSegment()
         segment.src_port = self.local_port
@@ -1184,22 +1261,61 @@ class TCPHandler(ipv4.IPv4Handler):
             self.receive_segment()
             if self.state == self.ESTABLISHED:
                 break
+        # CHANGED: a refused (RST) or timed out connection attempt returned
+        # silently before; the caller could not tell that open() failed
+        if self.state != self.ESTABLISHED:
+            raise err.NoTCPConnectionException(
+                    'connection to {}:{} failed (reset or timeout)'.format(
+                        remote_ip, remote_port))
 
 
     def receive(self, size=MAX_RWIN, pass_on_error=True):
         '''
-        Receive size bytes of data
+        Receive up to size bytes of data (returns b'' if nothing is available)
         :param size: if less or equal 0 read everything
         '''
-        result = b''
-        while len(self._recv_buffer) < size:
+        # CHANGED: The old loop dropped data: it copied size - len(result)
+        # bytes but then removed size bytes from the receive buffer. If the
+        # buffer already held size bytes or more, nothing was returned at
+        # all. size <= 0 now really returns everything as documented.
+        if size is None or size <= 0:
+            size = None
+        if size is None or len(self._recv_buffer) < size:
             self.receive_segment(pass_on_error)
-            result += self._recv_buffer[:size-len(result)]
-            self._recv_buffer = self._recv_buffer[size:]
-            if len(self._recv_buffer) == 0 or len(result) == size:
-                break
-        self._rcv_wnd = self._max_rwin - len(self._recv_buffer)
+        count = len(self._recv_buffer) if size is None else \
+                min(size, len(self._recv_buffer))
+        result = bytes(self._recv_buffer[:count])
+        # CHANGED: delete in place instead of creating a new copy of the rest
+        del self._recv_buffer[:count]
+
+        old_wnd = self._rcv_wnd
+        self._rcv_wnd = max(0, self._max_rwin - len(self._recv_buffer))
+        # CHANGED: Send a window update if the window has been (nearly)
+        # closed and now opened by a relevant amount (receiver side SWS
+        # avoidance, RFC 1122 4.2.3.3). Without it, a peer that saw a zero
+        # window had to wait for its persist timer.
+        if count > 0 and old_wnd < self._max_rwin // 2 and \
+                self._rcv_wnd - old_wnd >= min(self._max_rwin // 2,
+                                               self._mss) and \
+                self.state in (self.ESTABLISHED, self.FIN_WAIT_1,
+                               self.FIN_WAIT_2):
+            self.__send_window_update()
         return result
+
+
+    def __send_window_update(self):
+        '''
+        CHANGED: send a pure ACK announcing the current receive window
+        (unlike __send_ack this never changes the connection state)
+        '''
+        segment = TCPSegment()
+        segment.ack = 1
+        segment.src_port = self.local_port
+        segment.dst_port = self.remote_port
+        segment.seq_nr = self._snd_nxt
+        segment.ack_nr = self._rcv_nxt
+        segment.window = self._rcv_wnd
+        self.send_segment(segment)
 
 
     def __get_send_payload(self, eff_snd_wnd):
@@ -1208,26 +1324,17 @@ class TCPHandler(ipv4.IPv4Handler):
         :param eff_snd_wnd: effective send window
         :returns: payload as bytes or None if payload < MSS and outstanding acks
         '''
-        payload = b''
         slen = min(self._mss, eff_snd_wnd)
-        if len(self._rtx_queue) > 0:
-            # There is still unacknowledged data
-            if len(self._send_buffer) < self._mss:
-                return None
-            payload = bytes(self._send_buffer[0:slen])
-            self._send_buffer = self._send_buffer[slen:]
-        else:
-            # No unacknowledged data
-            if len(self._send_buffer) > self._mss:
-                payload = bytes(self._send_buffer[0:slen])
-                self._send_buffer = self._send_buffer[slen:]
-            else:
-                if slen > len(self._send_buffer):
-                    payload = bytes(self._send_buffer[0:])
-                    self._send_buffer.clear()
-                else:
-                    payload = bytes(self._send_buffer[0:slen])
-                    self._send_buffer = self._send_buffer[slen:]
+        # There is still unacknowledged data: only send full sized segments
+        if len(self._rtx_queue) > 0 and len(self._send_buffer) < self._mss:
+            return None
+        # CHANGED: The former branches all boiled down to "take
+        # min(slen, len(buffer)) bytes". 'self._send_buffer =
+        # self._send_buffer[slen:]' copied the complete remaining buffer for
+        # every segment (O(n^2) for large transfers); 'del' works in place.
+        count = min(slen, len(self._send_buffer))
+        payload = bytes(self._send_buffer[:count])
+        del self._send_buffer[:count]
         return payload
 
 
@@ -1254,26 +1361,51 @@ class TCPHandler(ipv4.IPv4Handler):
             if len(self._send_buffer) == 0 and len(self._rtx_queue) == 0:
                 break
 
-            # choose the lower of send window or remote receive window as
-            # effective send window
-            eff_snd_wnd = max(0, min(self._snd_wnd - self._in_flight,
-                    self._rem_rwnd - self._in_flight))
-
             # receive acknowledgements
             self.receive_segment()
             if self.state == self.CLOSE_WAIT:
                 self.close()
                 break
 
+            # CHANGED: no new data after our FIN has been sent; only wait for
+            # outstanding acknowledgements
+            if self.state not in (self.ESTABLISHED, self.CLOSE_WAIT):
+                if len(self._send_buffer) > 0:
+                    break
+                continue
+
+            if len(self._send_buffer) == 0:
+                continue
+
+            # CHANGED: The effective send window is
+            #   min(cwnd, rwnd) - (SND.NXT - SND.UNA)
+            # (RFC 5681 / RFC 793). Before, the window was computed *before*
+            # the ACKs were processed, and an additional check
+            # 'SND.NXT < SND.UNA + eff_snd_wnd' subtracted the data in flight
+            # a second time - effectively only half of the congestion window
+            # could ever be used.
+            flight_size = tools.mod32(self._snd_nxt - self._snd_una)
+            # CHANGED: Limited Transmit (RFC 3042): on the first and second
+            # duplicate ACK one new segment may be sent each, so that enough
+            # duplicate ACKs for a fast retransmit are generated even with a
+            # small window (otherwise every loss ends in a timeout of >= 1 s).
+            lim_tx = 0
+            if self._recovery == self.REC_NONE:
+                lim_tx = min(self._dup_ack_cnt, 2) * self._mss
+            eff_snd_wnd = max(0, min(self._snd_wnd + lim_tx, self._rem_rwnd)
+                              - flight_size)
+
             # send window full, do not send anything and wait for acks
             if eff_snd_wnd == 0:
                 continue
 
-            if not tools.tcp_sn_lt(self._snd_nxt,
-                    tools.mod32(self._snd_una + eff_snd_wnd)):
-                continue
-
-            if len(self._send_buffer) == 0:
+            # CHANGED: Sender side silly window syndrome avoidance (RFC 1122
+            # 4.2.3.4): do not send a segment smaller than one MSS unless all
+            # buffered data fits or at least half of the peer's maximum
+            # window can be used. Before, tiny segments (down to 1 byte) were
+            # sent whenever a few bytes of window became available.
+            if eff_snd_wnd < min(self._mss, len(self._send_buffer)) and \
+                    eff_snd_wnd < self._max_rem_rwnd // 2:
                 continue
 
             payload = self.__get_send_payload(eff_snd_wnd)
@@ -1295,6 +1427,16 @@ class TCPHandler(ipv4.IPv4Handler):
             segment.window = self._rcv_wnd
             self.send_segment(segment)
 
+        # CHANGED: data that could not be sent (or was never acknowledged
+        # because the connection was reset/aborted) was silently discarded
+        if len(self._send_buffer) > 0 or (self.state == self.CLOSED and
+                                          self._snd_una != self._snd_nxt):
+            unsent = len(self._send_buffer)
+            self._send_buffer.clear()
+            raise err.NoTCPConnectionException(
+                    'connection {} while sending, {} bytes not sent'.format(
+                        self.get_state_str(), unsent))
+
 
     def close(self):
         '''
@@ -1303,22 +1445,48 @@ class TCPHandler(ipv4.IPv4Handler):
         if self.state == self.CLOSED:
             raise err.NoTCPConnectionException('invalid state: ' + \
                     self.get_state_str())
-        segment = TCPSegment()
-        segment.src_port = self.local_port
-        segment.dst_port = self.remote_port
-        segment.fin = 1
-        segment.ack = 1
-        segment.seq_nr = self._snd_nxt
-        segment.ack_nr = self._rcv_nxt
-        segment.window = self._rcv_wnd
-        self.send_segment(segment)
-        if self.state == self.ESTABLISHED:
-            self.state = self.FIN_WAIT_1
-        while self.state != self.CLOSING and self.state != self.TIME_WAIT and \
-                self.state != self.CLOSED:
+        # CHANGED: nothing to tear down if the connection is not synchronized
+        if self.state in (self.LISTEN, self.SYN_SENT):
+            self.state = self.CLOSED
+            self._rtx_queue.clear()
+            self.__unhide()
+            return
+        # CHANGED: Only send a FIN if none has been sent yet. Calling close()
+        # in FIN-WAIT, CLOSING or LAST-ACK state sent a second FIN with a
+        # wrong sequence number. In CLOSE-WAIT the next state is LAST-ACK
+        # (RFC 793), not FIN-WAIT-1.
+        if self.state in (self.ESTABLISHED, self.SYN_RECEIVED,
+                          self.CLOSE_WAIT):
+            segment = TCPSegment()
+            segment.src_port = self.local_port
+            segment.dst_port = self.remote_port
+            segment.fin = 1
+            segment.ack = 1
+            segment.seq_nr = self._snd_nxt
+            segment.ack_nr = self._rcv_nxt
+            segment.window = self._rcv_wnd
+            self.send_segment(segment)
+            if self.state == self.CLOSE_WAIT:
+                self.state = self.LAST_ACK
+            else:
+                self.state = self.FIN_WAIT_1
+        # CHANGED: Also wait in CLOSING state until our FIN is acknowledged.
+        # The FIN is retransmitted by the retransmission queue and the
+        # connection is aborted after MAX_RETRIES; FIN-WAIT-2 (peer does not
+        # send its FIN) is limited by FIN_WAIT_2_TIMEOUT.
+        fin_wait_2_since = None
+        while self.state not in (self.TIME_WAIT, self.CLOSED):
             self.receive_segment()
+            if self.state == self.FIN_WAIT_2:
+                if fin_wait_2_since is None:
+                    fin_wait_2_since = time_ns()
+                elif time_ns() - fin_wait_2_since > \
+                        self.FIN_WAIT_2_TIMEOUT * 10**9:
+                    break
         if self.state != self.CLOSED:
             self.state = self.CLOSED
+        self._rtx_queue.clear()
+        self.__unhide()
         if self.debug:
             tools.print_rgb('connection CLOSED',
                     rgb=(127, 127, 127), bold=True)
@@ -1328,14 +1496,21 @@ class TCPHandler(ipv4.IPv4Handler):
         '''
         Actively reset the connection and send RST
         '''
-        segment = TCPSegment()
-        segment.src_port = self.local_port
-        segment.dst_port = self.remote_port
-        segment.rst = 1
-        segment.seq_nr = self._snd_nxt
-        segment.window = self._rcv_wnd
-        self.send_segment(segment)
+        # CHANGED: without a peer (e.g. in LISTEN state) building the RST
+        # segment failed because the remote port/address were None
+        if self.state not in (self.CLOSED, self.LISTEN) and \
+                self.remote_port is not None and self.remote_ip is not None:
+            segment = TCPSegment()
+            segment.src_port = self.local_port
+            segment.dst_port = self.remote_port
+            segment.rst = 1
+            segment.seq_nr = self._snd_nxt
+            segment.window = self._rcv_wnd
+            self.send_segment(segment)
         self.state = self.CLOSED
+        # CHANGED: nothing will ever be retransmitted after a reset
+        self._rtx_queue.clear()
+        self._in_flight = 0
 
 
     def __send_ack(self):
@@ -1351,6 +1526,12 @@ class TCPHandler(ipv4.IPv4Handler):
                         rgb=(127, 127, 127), bold=True)
             self.state = self.LAST_ACK
         if self.state == self.SYN_RECEIVED:
+            # CHANGED: If our SYN-ACK has already been sent (the peer
+            # retransmitted its SYN), retransmit the queued SYN-ACK. Before, a
+            # second SYN-ACK with the already advanced SND.NXT as sequence
+            # number was created and queued.
+            if self._snd_nxt != self._iss and len(self._rtx_queue) > 0:
+                return self.__retransmit(self._rtx_queue[0])
             answer.syn = 1
             answer.add_tcp_mss_option(self._mss)
         answer.src_port = self.local_port
@@ -1378,9 +1559,11 @@ class TCPHandler(ipv4.IPv4Handler):
             if seg_mss is not None:
                 if seg_mss < self._mss:
                     self._mss = seg_mss
-                    self._snd_wnd = seg_mss
             else:
                 self._mss = 536
+            # CHANGED: initial cwnd = 1 (negotiated) MSS; before, it kept the
+            # old value if no MSS option was present
+            self._snd_wnd = self._mss
             self._irs = segment.seq_nr
             self._rcv_nxt = self._irs
             self.remote_port = segment.src_port
@@ -1397,6 +1580,12 @@ class TCPHandler(ipv4.IPv4Handler):
         Process incoming segment in SYN_SENT state
         :param packet: Incoming packet
         '''
+        # CHANGED: RFC 793 p. 66: an ACK that does not acknowledge our SYN is
+        # not acceptable - such segments (incl. RSTs) are dropped. Before,
+        # any SYN-ACK or RST was accepted (e.g. from old connections).
+        if segment.ack == 1 and segment.ack_nr != self._snd_nxt:
+            return None
+
         conditions = (
                 segment.ack == 1,
                 segment.rst == 0,
@@ -1409,6 +1598,11 @@ class TCPHandler(ipv4.IPv4Handler):
             if seg_mss is not None:
                 if seg_mss < self._mss:
                     self._mss = seg_mss
+            else:
+                # CHANGED: default MSS if no option is present (RFC 1122)
+                self._mss = 536
+            # CHANGED: initial cwnd = 1 negotiated MSS
+            self._snd_wnd = self._mss
             self._irs = segment.seq_nr
             self._rcv_nxt = self._irs
             self.remote_port = segment.src_port
@@ -1417,7 +1611,8 @@ class TCPHandler(ipv4.IPv4Handler):
                 tools.print_rgb('\n\tentering ESTABLISHED state',
                         rgb=(127, 127, 127), bold=True)
             return segment
-        if segment.rst == 1:
+        # CHANGED: an RST is only acceptable if it acknowledges our SYN
+        if segment.rst == 1 and segment.ack == 1:
             if self.debug:
                 tools.print_rgb('\n\tRST received, entering CLOSED state',
                         rgb=(127, 127, 127), bold=True)
@@ -1431,32 +1626,38 @@ class TCPHandler(ipv4.IPv4Handler):
         Process incoming segment in SYN_RECV state
         :param packet: Incoming packet
         '''
+        # CHANGED: a FIN with ACK is processed like in ESTABLISHED state
+        # (RFC 793 p. 75: enter CLOSE-WAIT). Before, the connection went into
+        # FIN-WAIT-1, which is the state for a *locally* initiated close.
+        # Segments without ACK are dropped (RFC 793 p. 72).
         conditions = (
                 segment.ack == 1,
                 segment.rst == 0,
-                segment.fin == 0,
                 segment.syn == 0
                 )
 
         if all(conditions):
+            # CHANGED: the ACK has to acknowledge our SYN-ACK
+            if not self.__ack_acceptable(segment.ack_nr):
+                return None
             self.state = self.ESTABLISHED
             if self.debug:
                 tools.print_rgb('\n\tentering ESTABLISHED state',
                         rgb=(127, 127, 127), bold=True)
+            if segment.fin == 1:
+                self.state = self.CLOSE_WAIT
+                if self.debug:
+                    tools.print_rgb(
+                            '\n\tFIN received, entering CLOSE-WAIT state',
+                            rgb=(127, 127, 127), bold=True)
             return segment
-        if segment.syn == 1:
+        if segment.syn == 1 and segment.rst == 0:
             # probably a retransmission
             return segment
         if segment.rst == 1:
             self.state = self.LISTEN
             if self.debug:
                 tools.print_rgb('\n\tRST received, entering LISTEN state',
-                        rgb=(127, 127, 127), bold=True)
-            return segment
-        if segment.fin == 1:
-            self.state = self.FIN_WAIT_1
-            if self.debug:
-                tools.print_rgb('\n\tFIN received, entering FIN-WAIT-1 state',
                         rgb=(127, 127, 127), bold=True)
             return segment
         return None
@@ -1501,14 +1702,21 @@ class TCPHandler(ipv4.IPv4Handler):
                 )
 
         if all(conditions):
-            self.state = self.FIN_WAIT_2
-            if self.debug:
-                tools.print_rgb('\n\tentering FIN-WAIT-2 state',
-                        rgb=(127, 127, 127), bold=True)
-            if segment.fin == 1:
-                self.state = self.CLOSING
+            # CHANGED: Only an ACK of our FIN leads to FIN-WAIT-2 (RFC 793
+            # p. 73). Before, any ACK (e.g. for data sent before the FIN) was
+            # taken as acknowledgement of the FIN. FIN + ACK of our FIN leads
+            # to TIME-WAIT, a FIN without ACK of our FIN to CLOSING.
+            fin_acked = segment.ack_nr == self._snd_nxt
+            if fin_acked:
+                self.state = self.FIN_WAIT_2
                 if self.debug:
-                    tools.print_rgb('\n\tFIN received, entering CLOSING state',
+                    tools.print_rgb('\n\tentering FIN-WAIT-2 state',
+                            rgb=(127, 127, 127), bold=True)
+            if segment.fin == 1:
+                self.state = self.TIME_WAIT if fin_acked else self.CLOSING
+                if self.debug:
+                    tools.print_rgb('\n\tFIN received, entering {} state'.format(
+                            self.get_state_str()),
                             rgb=(127, 127, 127), bold=True)
             return segment
         if segment.rst == 1:
@@ -1551,10 +1759,11 @@ class TCPHandler(ipv4.IPv4Handler):
         Process incoming segment in CLOSE_WAIT state
         :param packet: Incoming packet
         '''
+        # CHANGED: also accept retransmitted FINs (our ACK may have been
+        # lost); they were dropped before and never acknowledged
         conditions = (
                 segment.ack == 1,
                 segment.rst == 0,
-                segment.fin == 0,
                 segment.syn == 0
                 )
 
@@ -1574,11 +1783,18 @@ class TCPHandler(ipv4.IPv4Handler):
         Process incoming segment in CLOSING state
         :param packet: Incoming packet
         '''
-        if segment.ack == 1:
+        # CHANGED: only the ACK of our FIN ends the CLOSING state
+        if segment.ack == 1 and segment.ack_nr == self._snd_nxt:
             self.state = self.TIME_WAIT
             if self.debug:
                 tools.print_rgb('\n\tentering TIME-WAIT state',
                         rgb=(127, 127, 127), bold=True)
+            return segment
+        if segment.rst == 1:
+            self.state = self.CLOSED
+            return segment
+        # still process retransmitted FINs etc. (they will be acknowledged)
+        if segment.ack == 1:
             return segment
         return None
 
@@ -1593,7 +1809,10 @@ class TCPHandler(ipv4.IPv4Handler):
                     rgb=(127, 127, 127), bold=True)
             tools.print_rgb('\n\tdroped segment SEQ {}'.format(segment.ack_nr),
                     rgb=(127, 127, 127))
-            self.state = self.CLOSED
+        # CHANGED: this assignment was indented into the 'if self.debug'
+        # block, so the state only changed with debugging enabled
+        self.state = self.CLOSED
+        return None
 
 
     def __recv_last_ack(self, segment: TCPSegment):
@@ -1601,13 +1820,16 @@ class TCPHandler(ipv4.IPv4Handler):
         Process incoming segment in LAST_ACK state
         :param packet: Incoming packet
         '''
-        if segment.ack == 1:
+        # CHANGED: only the ACK of our FIN closes the connection
+        if segment.ack == 1 and segment.ack_nr == self._snd_nxt:
             self.state = self.CLOSED
             if self.debug:
                 tools.print_rgb('\n\tentering CLOSED state',
                         rgb=(127, 127, 127), bold=True)
-            tools.unhide_from_krnl_in(self.interface, self.local_ip,
-                    self.local_port)
+            self.__unhide()
+            return segment
+        if segment.ack == 1 and segment.rst == 0:
+            # e.g. a retransmitted FIN - process it so that it is acknowledged
             return segment
         if segment.rst == 1:
             self.state = self.CLOSED
@@ -1615,116 +1837,246 @@ class TCPHandler(ipv4.IPv4Handler):
         return None
 
 
+    def __ack_acceptable(self, ack_nr):
+        '''
+        CHANGED: new helper - SND.UNA < ack_nr <= SND.NXT (RFC 793)
+        '''
+        return tools.tcp_sn_lt(self._snd_una, ack_nr) and \
+                not tools.tcp_sn_gt(ack_nr, self._snd_nxt)
+
+
+    def __retransmit(self, rtx_entry, dont_frag=True):
+        '''
+        CHANGED: new helper - retransmit the segment of a retransmission queue
+        entry. ACK number and window are updated to the current values (the
+        old code resent stale values) and the entry is marked as
+        retransmitted, so that no RTT sample is taken from it (Karn's
+        algorithm, RFC 6298 section 3). Before, fast retransmits did not mark
+        the segment and produced wrong RTT samples.
+        '''
+        segment = rtx_entry['segment']
+        if segment.ack == 1:
+            segment.ack_nr = self._rcv_nxt
+            segment.window = self._rcv_wnd
+        rtx_entry['rtx'] = True
+        rtx_entry['time'] = time_ns()
+        return super().send(segment, dont_frag)
+
+
     def __clean_rtx_queue(self):
         '''
         remove acknowledged segments from rtx_queue
+
+        CHANGED (rewritten):
+        - A segment was considered acknowledged if SND.UNA > SEQ + LEN - 1.
+          For segments without payload (SYN, FIN) this is true for
+          SND.UNA == SEQ, i.e. *before* they were acknowledged, so a lost FIN
+          was never retransmitted. The SYN/FIN flags now count as one
+          sequence number each.
+        - Partially acknowledged segments were truncated with
+          payload[SND.UNA:], i.e. the absolute sequence number was used as
+          index, which removed (nearly) all data, and the sequence number of
+          the segment was not advanced. Now exactly the acknowledged bytes are
+          removed and SEQ is set to SND.UNA.
+        - Only one RTT sample per ACK is taken (from the most recently sent,
+          not retransmitted segment acknowledged by it) and never from
+          retransmitted segments (Karn).
+        - The retransmission timer is restarted whenever new data is
+          acknowledged (RFC 6298 5.3), also for partial acknowledgements.
+        - The queue is ordered by sequence numbers, so processing stops at the
+          first segment that is not acknowledged.
         '''
-        unacknowledged = []
+        now = time_ns()
+        rtt_sample = None
+        acked_new = False
+        acked_cnt = 0
         for rtx_entry in self._rtx_queue:
-            if tools.tcp_sn_gt(
-                    self._snd_una,
-                    tools.mod32(rtx_entry['segment'].seq_nr + \
-                            rtx_entry['segment'].length - 1)
-                    ):
-                if rtx_entry['delay'] == 0:
-                    self.__calc_rto(time_ns() - rtx_entry['time'])
-                self._in_flight -= rtx_entry['segment'].length
+            segment = rtx_entry['segment']
+            seg_end = tools.mod32(segment.seq_nr + segment.length +
+                                  segment.syn + segment.fin)
+            if not tools.tcp_sn_lt(self._snd_una, seg_end):
+                # completely acknowledged
+                self._in_flight -= segment.length
+                if not rtx_entry['rtx']:
+                    rtt_sample = now - rtx_entry['time']
+                acked_new = True
+                acked_cnt += 1
                 if self.debug:
                     tools.print_rgb(
                             '\tremoving segment from retransmission queue',
                             rgb=(127, 127, 127))
                     tools.print_rgb('\t\tSEQNR {} ACKNR {} UNA {}'.format(
-                        rtx_entry['segment'].seq_nr,
-                        rtx_entry['segment'].ack_nr,
-                        self._snd_una), rgb=(127, 127, 127))
+                        segment.seq_nr, segment.ack_nr, self._snd_una),
+                        rgb=(127, 127, 127))
                 continue
-            if tools.tcp_sn_gt(self._snd_una, rtx_entry['segment'].seq_nr):
-                pl_slice = rtx_entry['segment'].payload[self._snd_una:]
-                self._in_flight -= (rtx_entry['segment'].length - len(pl_slice))
-                rtx_entry['segment'].payload = pl_slice
-                if rtx_entry['delay'] == 0:
-                    self.__calc_rto(time_ns() - rtx_entry['time'])
+            if tools.tcp_sn_lt(segment.seq_nr, self._snd_una):
+                # partially acknowledged
+                acked_len = tools.mod32(self._snd_una - segment.seq_nr)
+                segment.payload = segment.payload[acked_len:]
+                segment.seq_nr = self._snd_una
+                self._in_flight -= acked_len
+                if not rtx_entry['rtx']:
+                    rtt_sample = now - rtx_entry['time']
+                acked_new = True
                 if self.debug:
                     tools.print_rgb(
-                            '\ttruncating segment payload in rtx queue',
-                            rgb=(127, 100, 100))
-                    tools.print_rgb('\t\tSEQNR {} ACKNR {}'.format(
-                        rtx_entry['segment'].seq_nr,
-                        rtx_entry['segment'].ack_nr), rgb=(127, 100, 100))
-                    tools.print_rgb('\t\tUNA {} > {}? length {} Bytes'.format(
-                        self._snd_una,
-                        rtx_entry['segment'].seq_nr,
-                        rtx_entry['segment'].length), rgb=(255, 0, 0))
-            unacknowledged.append(rtx_entry)
-        if len(unacknowledged) < len(self._rtx_queue):
-            self._rtx_timer = time_ns() if len(unacknowledged) > 0 else 0
-        self._rtx_queue = unacknowledged
+                            '\ttruncating segment payload in rtx queue by '
+                            '{} bytes'.format(acked_len), rgb=(127, 100, 100))
+            break
+        if acked_cnt > 0:
+            del self._rtx_queue[:acked_cnt]
+        self._in_flight = max(0, self._in_flight)
+        if rtt_sample is not None:
+            self.__calc_rto(rtt_sample)
+        if acked_new:
+            self._rtx_timer = now if len(self._rtx_queue) > 0 else 0
 
 
     def __process_rtx_queue(self, dont_frag=True, pass_on_error=True):
         '''
         resend unacknowledged segments if rto is exceeded
+
+        CHANGED: Fast retransmit has been moved to __fast_retransmit(); this
+        method only handles retransmission timeouts now. Changes:
+        - ssthresh = max(FlightSize / 2, 2 * SMSS) as stated in the comment
+          (RFC 5681 eq. 4). The code used cwnd instead of FlightSize, which
+          is exactly the mistake the RFC warns about.
+        - ssthresh is only reduced on the first timeout of a segment; for
+          further timeouts of the same segment it is held constant (RFC 5681
+          section 3.1).
+        - after abort() nothing is sent anymore (the segment was still
+          retransmitted after the RST before).
         '''
-        if len(self._rtx_queue) > 0:
-            rtx_entry = self._rtx_queue[0]
-        else:
+        if len(self._rtx_queue) == 0:
             return
         if self.state == self.CLOSED:
             self._rtx_queue.clear()
             return
         if self._rtx_timer == 0:
             return
-        if self._dup_ack_cnt > 2:
-            if self.debug:
-                tools.print_rgb('\ttriple DUP-ACK: ',
-                        rgb=(255, 50, 50), bold=True, end='')
-            if self.debug:
-                tools.print_rgb('resending {}'.format(
-                        rtx_entry['segment'].seq_nr),
-                        rgb=(127, 127, 127), bold=True)
-            self._dup_ack_cnt = 0
-            super().send(rtx_entry['segment'], dont_frag)
-            curr_time = time_ns()
-            self._rtx_queue[0]['time'] = curr_time
-            self._rtx_timer = curr_time
-            #self._ssthresh = max(self._in_flight // 2, 2 * self._mss)
-            self._ssthresh = max(self._snd_wnd // 2, 2 * self._mss)
-            self._snd_wnd = self._ssthresh
-            if self.debug:
-                tools.print_rgb('\tset slow start threshold to {}'.format(
-                    self._ssthresh), rgb=(224, 127, 127))
+
+        rtx_entry = self._rtx_queue[0]
+        curr_time = time_ns()
+        if self._rtx_timer + (self._rto << rtx_entry['delay']) >= curr_time:
             return
 
-        # resend timed out segments
-        curr_time = time_ns()
-        if self._rtx_timer + (self._rto << rtx_entry['delay']) < curr_time:
-            # Timeout! RFC 2581: ssthresh = max (FlightSize / 2, 2*SMSS)
-            # Implementation Note: an easy mistake to make is to
-            # simply use cwnd, rather than FlightSize, which in some
-            # implementations may incidentally increase well beyond rwnd.
-
-            #self._ssthresh = max(self._in_flight // 2, 2 * self._mss)
-            self._ssthresh = max(self._snd_wnd // 2, 2 * self._mss)
-            self._snd_wnd = self._mss
+        # Timeout!
+        if rtx_entry['delay'] >= self.MAX_RETRIES:
             if self.debug:
-                tools.print_rgb(
-                    '\tretransmission timeout exceeded, resend segment',
+                tools.print_rgb('\tmaximum number of retransmissions '
+                                'exceeded, aborting connection',
+                                rgb=(255, 50, 50), bold=True)
+            self.abort()
+            return
+
+        if rtx_entry['delay'] == 0:
+            flight_size = tools.mod32(self._snd_nxt - self._snd_una)
+            self._ssthresh = max(flight_size // 2, 2 * self._mss)
+        # loss window: 1 segment (RFC 5681 section 3.1)
+        self._snd_wnd = self._mss
+        # CHANGED: every segment sent before the timeout is regarded as lost;
+        # further partial ACKs up to 'recover' trigger the retransmission of
+        # the next segment (see __process_segment). No fast retransmit for
+        # duplicate ACKs caused by these segments (RFC 6582 section 3.2).
+        self._recovery = self.REC_LOSS
+        self._recover = self._snd_nxt
+        self._dup_ack_cnt = 0
+        if self.debug:
+            tools.print_rgb(
+                '\tretransmission timeout exceeded, resend segment',
+                rgb=(255, 50, 50), bold=True)
+            tools.print_rgb(
+                    '\t\tSEQNR {} ACKNR {} WAITT {} ns RTO {} ns'.format(
+                    rtx_entry['segment'].seq_nr,
+                    rtx_entry['segment'].ack_nr,
+                    curr_time - self._rtx_timer,
+                    self._rto), rgb=(255, 50, 50))
+            tools.print_rgb(
+                '\t\tset SND_WND {} SSTHRESH {}'.format(
+                    self._snd_wnd, self._ssthresh),
+                rgb=(150, 50, 50), bold=True)
+        self.__retransmit(rtx_entry, dont_frag)
+        self._rtx_timer = curr_time
+        rtx_entry['delay'] += 1
+
+
+    def __fast_retransmit(self):
+        '''
+        CHANGED: new method - fast retransmit on the third duplicate ACK
+        (RFC 5681 section 3.2 steps 2 and 3, RFC 6582 section 3.2 step 2)
+
+        The old implementation retransmitted on every third duplicate ACK and
+        halved cwnd each time, so a single loss with a large window collapsed
+        cwnd to 2 * SMSS. Fast recovery (window inflation) was missing.
+        '''
+        if len(self._rtx_queue) == 0:
+            return
+        flight_size = tools.mod32(self._snd_nxt - self._snd_una)
+        self._ssthresh = max(flight_size // 2, 2 * self._mss)
+        self.__retransmit(self._rtx_queue[0])
+        self._rtx_timer = time_ns()
+        # inflate cwnd by the 3 segments that have left the network
+        self._snd_wnd = self._ssthresh + 3 * self._mss
+        self._recovery = self.REC_FAST
+        self._recover = self._snd_nxt
+        if self.debug:
+            tools.print_rgb('\ttriple DUP-ACK: resending {}'.format(
+                    self._rtx_queue[0]['segment'].seq_nr),
                     rgb=(255, 50, 50), bold=True)
-                tools.print_rgb(
-                        '\t\tSEQNR {} ACKNR {} WAITT {} ns RTO {} ns'.format(
-                        rtx_entry['segment'].seq_nr,
-                        rtx_entry['segment'].ack_nr,
-                        curr_time - self._rtx_timer,
-                        self._rto), rgb=(255, 50, 50))
-                tools.print_rgb(
-                    '\t\tset SND_WND {} SSTHRESH {}'.format(
-                        self._snd_wnd, self._ssthresh),
-                    rgb=(150, 50, 50), bold=True)
-            if rtx_entry['delay'] > 6:
-                self.abort()
-            super().send(rtx_entry['segment'], dont_frag)
-            self._rtx_timer = curr_time
-            self._rtx_queue[0]['delay'] += 1
+            tools.print_rgb('\tset slow start threshold to {}'.format(
+                self._ssthresh), rgb=(224, 127, 127))
+
+
+    def __on_new_ack(self, acked):
+        '''
+        CHANGED: new method - congestion control for an ACK that acknowledges
+        acked bytes of new data (SND.UNA has already been advanced and the
+        retransmission queue cleaned).
+
+        The old code increased cwnd for *every* acceptable segment, including
+        data segments of the peer and ACKs that did not acknowledge anything
+        new. RFC 5681 only allows growth for ACKs of new data:
+          slow start:            cwnd += min(N, SMSS)
+          congestion avoidance:  cwnd += SMSS * SMSS / cwnd  (at least 1 byte)
+        '''
+        self._dup_ack_cnt = 0
+        if self._recovery != self.REC_NONE:
+            if not tools.tcp_sn_lt(self._snd_una, self._recover):
+                # full acknowledgement: leave recovery
+                if self._recovery == self.REC_FAST:
+                    # RFC 6582 section 3.2 step 3, option (1)
+                    flight_size = tools.mod32(self._snd_nxt - self._snd_una)
+                    self._snd_wnd = min(self._ssthresh,
+                                        max(flight_size, self._mss)
+                                        + self._mss)
+                self._recovery = self.REC_NONE
+                if self.debug:
+                    tools.print_rgb('\tleaving loss recovery, cwnd = {}'.format(
+                        self._snd_wnd), rgb=(127, 127, 127))
+                return
+            # partial acknowledgement: the next segment has been lost as well
+            if len(self._rtx_queue) > 0:
+                self.__retransmit(self._rtx_queue[0])
+            if self._recovery == self.REC_FAST:
+                # RFC 6582 section 3.2 step 4: deflate by the amount of new
+                # data acknowledged, add back one SMSS if >= SMSS was acked
+                self._snd_wnd = max(self._mss, self._snd_wnd - acked +
+                                    (self._mss if acked >= self._mss else 0))
+                return
+            # REC_LOSS: grow cwnd by slow start below
+
+        if self._snd_wnd < self._ssthresh:
+            # Slow Start
+            self._snd_wnd += min(acked, self._mss)
+            if self.debug:
+                tools.print_rgb('\tSLOW_START: cwnd = {} bytes'.format(
+                    self._snd_wnd), rgb=(127, 127, 127))
+        else:
+            # Congestion Avoidance
+            self._snd_wnd += max(1, self._mss * self._mss // self._snd_wnd)
+            if self.debug:
+                tools.print_rgb('\tAIMD: cwnd = {} bytes'.format(
+                            self._snd_wnd), rgb=(127, 127, 127))
 
 
     def send_segment(self, segment, dont_frag=True):
@@ -1743,9 +2095,11 @@ class TCPHandler(ipv4.IPv4Handler):
             self._in_flight += segment.length
             if len(self._rtx_queue) == 0:
                 self._rtx_timer = time_ns()
+            # CHANGED: 'rtx' marks retransmitted segments (Karn's algorithm)
             self._rtx_queue.append({'segment': segment,
                                     'time': time_ns(),
-                                    'delay': 0})
+                                    'delay': 0,
+                                    'rtx': False})
         self._snd_nxt = tools.mod32(self._snd_nxt + ack_len)
         if self.debug:
             tools.print_rgb(
@@ -1756,7 +2110,10 @@ class TCPHandler(ipv4.IPv4Handler):
                         '--RWND-{:-<8}--FLAGS-{:-<15}> '.format(
                         segment.window,
                         segment.get_flag_str()), rgb=(50, 255, 50), bold=True)
-        return super().send(segment, dont_frag) - segment.data_offset * 4
+        # CHANGED: never return a negative number of payload bytes if the
+        # frame could not be sent (send() returns 0 in that case)
+        return max(0, super().send(segment, dont_frag) -
+                   segment.data_offset * 4)
 
 
     def __get_cat_str(self, cat_bitmap):
@@ -1810,8 +2167,12 @@ class TCPHandler(ipv4.IPv4Handler):
                 and segment.ack_nr == self._snd_una \
                 and segment.window == self._rem_rwnd \
                 and self._rcv_nxt != 0 \
-                and self._snd_nxt != self._iss \
+                and self._snd_una != self._snd_nxt \
                 and result == 0:
+            # CHANGED: RFC 5681 requires outstanding data for a duplicate ACK
+            # (SND.UNA != SND.NXT). 'SND.NXT != ISS' was true for the whole
+            # connection, so every window probe/keep-alive while no data was
+            # outstanding was counted as duplicate ACK.
             result |= self.SEG_DUP_ACK
         if result == 0 and self._is_in_rcv_seq_space(segment):
             if seg_size == 0:
@@ -1839,6 +2200,9 @@ class TCPHandler(ipv4.IPv4Handler):
             return None
 
         self.__process_rtx_queue()
+        # CHANGED: the retransmission timer may have aborted the connection
+        if self.state == self.CLOSED:
+            return None
 
         if self.local_port is None:
             raise err.InvalidPortException('local TCP port missing')
@@ -1850,13 +2214,48 @@ class TCPHandler(ipv4.IPv4Handler):
         if packet is None:
             return None
 
-        segment = TCPSegment.from_packet(packet)
+        # CHANGED: malformed segments from the network raised exceptions
+        # (or caused endless loops) inside the state machine
+        try:
+            segment = TCPSegment.from_packet(packet)
+        except (err.InvalidHeaderValueException, IndexError, ValueError,
+                struct.error) as ex:
+            if pass_on_error:
+                if self.debug:
+                    tools.print_rgb('\n\tmalformed segment dropped: {}'.format(
+                        ex), rgb=(199, 30, 30))
+                return None
+            raise ex
         if segment.dst_port != self.local_port:
             return None
 
         if self.remote_port is not None:
             if segment.src_port != self.remote_port:
                 return None
+
+        # CHANGED: Verify the checksum *before* the state handler runs. The
+        # handlers change the state (e.g. on RST/FIN), so a corrupted segment
+        # could tear down the connection although it was discarded afterwards.
+        # Frames whose checksum has not been calculated yet by the sending
+        # local kernel (checksum offloading, see EthernetHandler) cannot be
+        # verified and are accepted.
+        if not self.rx_csum_not_ready and not segment.verify_checksum():
+            if self.debug:
+                tools.print_rgb('\n\t!invalid TCP checksum!',
+                        rgb=(199, 30, 30))
+            return None
+
+        # CHANGED: In synchronized states an RST is only accepted if its
+        # sequence number lies in the receive window (RFC 793 p. 37,
+        # RFC 5961). Otherwise everybody who knows the ports could reset the
+        # connection with an arbitrary sequence number.
+        if segment.rst == 1 and \
+                self.state not in (self.LISTEN, self.SYN_SENT) and \
+                not self._is_in_rcv_seq_space(segment):
+            if self.debug:
+                tools.print_rgb('\n\tRST outside receive window dropped',
+                        rgb=(199, 30, 30))
+            return None
 
         if self.state not in [self.SYN_SENT, self.LISTEN] and self.debug:
             if not self._is_in_rcv_seq_space(segment):
@@ -1879,13 +2278,6 @@ class TCPHandler(ipv4.IPv4Handler):
                         rgb=(199, 30, 30), bold=True)
             return None
 
-        # evaluate checksum
-        if not next_seg.verify_checksum():
-            if self.debug:
-                tools.print_rgb('\n\t!invalid TCP checksum!',
-                        rgb=(199, 30, 30))
-            return None
-
         if self.state == self.SYN_RECEIVED:
             self.remote_ip = packet.src_addr
 
@@ -1902,12 +2294,12 @@ class TCPHandler(ipv4.IPv4Handler):
         pl_len = next_seg.length
         if pl_len > 0:
             self._recv_buffer.extend(next_seg.payload)
-            rwin_bytes = self._rcv_wnd
-            buf_len = len(self._recv_buffer)
-            if rwin_bytes > buf_len:
-                self._rcv_wnd = rwin_bytes - buf_len
-            else:
-                self._rcv_wnd = 0
+            # CHANGED: The window is the free space in the receive buffer.
+            # Before, the *complete* buffer length was subtracted from the
+            # already reduced window on every segment, so buffered bytes were
+            # counted several times and the window closed much too early
+            # (which throttled the peer).
+            self._rcv_wnd = max(0, self._max_rwin - len(self._recv_buffer))
 
 
     def __process_segment(self, next_seg):
@@ -1916,45 +2308,51 @@ class TCPHandler(ipv4.IPv4Handler):
 
         :param next_seg: TCP segment to process
         '''
-        seg_cat = self.__categorize_segment(next_seg)
-        
-        if not seg_cat & self.SEG_RETX and not seg_cat & self.SEG_OOO:
-            self.__extend_recv_buffer(next_seg)
+        # CHANGED: Trim data that has already been received from the start of
+        # the segment (e.g. a retransmission that overlaps new data). Before,
+        # such segments were categorized as retransmission and dropped
+        # completely, including their new data.
+        if next_seg.length > 0 and self._irs is not None and \
+                tools.tcp_sn_lt(next_seg.seq_nr, self._rcv_nxt) and \
+                tools.tcp_sn_lt(self._rcv_nxt, tools.mod32(
+                    next_seg.seq_nr + next_seg.length)):
+            overlap = tools.mod32(self._rcv_nxt - next_seg.seq_nr)
+            next_seg.payload = next_seg.payload[overlap:]
+            next_seg.seq_nr = self._rcv_nxt
 
-        # advance self._rcv_nxt
-        if not seg_cat & self.SEG_RETX and not seg_cat & self.SEG_OOO:
+        seg_cat = self.__categorize_segment(next_seg)
+        in_order = not seg_cat & self.SEG_RETX and not seg_cat & self.SEG_OOO
+
+        if in_order:
+            self.__extend_recv_buffer(next_seg)
+            # advance self._rcv_nxt
             self._rcv_nxt = tools.mod32(self._rcv_nxt + next_seg.length)
             # SYN and FIN flag are treated as one virtual byte
             if next_seg.syn == 1 or next_seg.fin == 1:
                 self._rcv_nxt = tools.mod32(self._rcv_nxt + 1)
             # now process previously received out-of-order segments
             if len(self._ooo_queue) > 0:
-                if self.debug:
-                    tools.print_rgb('\tprocessing OOO queue', rgb=(127, 127, 127))
-                    tools.print_rgb(f'\t{len(self._ooo_queue)} segments -->', 
-                            rgb=(127, 127, 127),
-                            bold=True,
-                            end='')
-                for seq_nr in sorted(self._ooo_queue):
-                    if seq_nr == self._rcv_nxt:
-                        ooo_seg = self._ooo_queue[seq_nr]
-                        self.__extend_recv_buffer(self._ooo_queue[seq_nr])
-                        self._rcv_nxt = tools.mod32(self._rcv_nxt + ooo_seg.length)
-                        if next_seg.syn == 1 or next_seg.fin == 1:
-                            self._rcv_nxt = tools.mod32(self._rcv_nxt + 1)
-                        del self._ooo_queue[seq_nr]
-                if self.debug:
-                    tools.print_rgb(f'\t{len(self._ooo_queue)} segments', 
-                            rgb=(127, 127, 127), bold=True)
+                self.__process_ooo_queue()
 
-        # advance self._una if ack number is greater or equal UNA
-        if tools.tcp_sn_gt(next_seg.ack_nr, tools.mod32(self._snd_una - 1)):
+        # CHANGED: Only accept ACKs with SND.UNA < SEG.ACK <= SND.NXT
+        # (RFC 793 p. 72). Before, SND.UNA was set to any ACK number >=
+        # SND.UNA, even to ACKs for data that has never been sent, and also
+        # for segments without ACK flag (e.g. the initial SYN, whose ACK
+        # field is undefined).
+        acked = 0
+        if next_seg.ack == 1 and self.__ack_acceptable(next_seg.ack_nr):
+            acked = tools.mod32(next_seg.ack_nr - self._snd_una)
+            # CHANGED: the SYN occupies one sequence number but is no data;
+            # it must not increase cwnd (cwnd = MSS + 1 led to 1 byte segments)
+            if self._snd_una == self._iss:
+                acked -= 1
             self._snd_una = next_seg.ack_nr
 
         if not seg_cat & self.SEG_RETX:
             # update remote receive window, if necessary
             if self._rem_rwnd != next_seg.window:
                 self._rem_rwnd = next_seg.window
+                self._max_rem_rwnd = max(self._max_rem_rwnd, self._rem_rwnd)
 
         if self.debug:
             tools.print_rgb(
@@ -1969,41 +2367,91 @@ class TCPHandler(ipv4.IPv4Handler):
             tools.print_rgb('\tsegment categories: [{}]'.format(
                     self.__get_cat_str(seg_cat)),
                     rgb=(75, 75, 127), bold=True)
+
+        # CHANGED: Clean the retransmission queue whenever new data has been
+        # acknowledged - also if the segment itself is a retransmission or
+        # out of order (its ACK field is valid nevertheless). Before, the
+        # queue was only cleaned for in-order segments.
+        if acked > 0 or self._snd_una != self._rtx_una:
+            self.__clean_rtx_queue()
+            self._rtx_una = self._snd_una
+        if acked > 0:
+            self.__on_new_ack(acked)
+
         # only acknowledge if segment is not a pure ACK and not a reset
         if not seg_cat & self.SEG_PURE_ACK \
                 and not seg_cat & self.SEG_RST \
                 and not seg_cat & self.SEG_DUP_ACK:
             self.__send_ack()
+
         if seg_cat & self.SEG_DUP_ACK:
             # duplicate ACK received
+            # CHANGED: fast retransmit only on the *third* duplicate ACK and
+            # only once per loss event (RFC 5681 3.2, RFC 6582 3.2 step 2);
+            # every further duplicate ACK during fast recovery inflates cwnd
+            # by one SMSS (RFC 5681 3.2 step 4).
             self._dup_ack_cnt += 1
-            if self._dup_ack_cnt > 2:
-                # Fast Retransmit/Recovery
-                self.__process_rtx_queue()
-        if seg_cat & self.SEG_ACK:
-            # valid ACK received
-            self._dup_ack_cnt = 0
-
-            if self._snd_wnd < self._ssthresh:
-                # Slow Start
+            if self._recovery == self.REC_FAST:
                 self._snd_wnd += self._mss
-                if self.debug:
-                    tools.print_rgb('\tSLOW_START: cwnd = {} bytes'.format(
-                        self._snd_wnd), rgb=(127, 127, 127))
-            else:
-                # Congestion Avoidance
-                self._snd_wnd += self._mss * self._mss // self._snd_wnd
-                if self.debug:
-                    tools.print_rgb('\tAIMD: cwnd = {} bytes'.format(
-                                self._snd_wnd), rgb=(127, 127, 127))
+            elif self._recovery == self.REC_NONE and \
+                    self._dup_ack_cnt == 3 and \
+                    not tools.tcp_sn_lt(next_seg.ack_nr, self._recover):
+                # self._recover holds SND.NXT at the start of the last
+                # recovery, i.e. "highest sequence number transmitted" + 1
+                self.__fast_retransmit()
+
         if seg_cat & self.SEG_RETX:
             return None
         if seg_cat & self.SEG_OOO:
             # buffering out-of-order segments
             self._ooo_queue[next_seg.seq_nr] = next_seg
             return None
-        self.__clean_rtx_queue()
         return next_seg
+
+
+    def __process_ooo_queue(self):
+        '''
+        CHANGED: new method (moved out of __process_segment and fixed)
+        Append buffered out-of-order segments that now fit to the receive
+        buffer.
+        - the segments are sorted relative to RCV.NXT (sorting by the raw
+          sequence number failed at the 2**32 wrap around)
+        - the FIN flag of the *buffered* segment is evaluated (the old code
+          checked the flags of the current segment instead)
+        - segments that are completely covered by data received in the
+          meantime are removed (before, they stayed in the queue forever)
+        - partially covered segments are trimmed
+        '''
+        if self.debug:
+            tools.print_rgb('\tprocessing OOO queue', rgb=(127, 127, 127))
+            tools.print_rgb(f'\t{len(self._ooo_queue)} segments -->',
+                    rgb=(127, 127, 127),
+                    bold=True,
+                    end='')
+        rcv_nxt = self._rcv_nxt
+        for seq_nr in sorted(self._ooo_queue,
+                             key=lambda sn: tools.mod32(sn - rcv_nxt)):
+            ooo_seg = self._ooo_queue[seq_nr]
+            seg_end = tools.mod32(seq_nr + ooo_seg.length + ooo_seg.fin)
+            if not tools.tcp_sn_lt(self._rcv_nxt, seg_end):
+                # already received completely
+                del self._ooo_queue[seq_nr]
+                continue
+            if tools.tcp_sn_lt(self._rcv_nxt, seq_nr):
+                # there is still a gap
+                break
+            overlap = tools.mod32(self._rcv_nxt - seq_nr)
+            if overlap > 0:
+                ooo_seg.payload = ooo_seg.payload[overlap:]
+                ooo_seg.seq_nr = self._rcv_nxt
+            self.__extend_recv_buffer(ooo_seg)
+            self._rcv_nxt = tools.mod32(self._rcv_nxt + ooo_seg.length)
+            if ooo_seg.fin == 1:
+                self._rcv_nxt = tools.mod32(self._rcv_nxt + 1)
+            del self._ooo_queue[seq_nr]
+        if self.debug:
+            tools.print_rgb(f'\t{len(self._ooo_queue)} segments',
+                    rgb=(127, 127, 127), bold=True)
 
 
     def _is_in_rcv_seq_space(self, segment: TCPSegment):
@@ -2053,5 +2501,8 @@ class TCPHandler(ipv4.IPv4Handler):
                     beta * abs(self._srtt - self._rtt)
             self._srtt = (1 - alpha) * self._srtt + alpha * self._rtt
         self._rto = int(self._srtt + (self._rttvar * 4))
-        if self._rto < 10 ** 9:
-            self._rto = 10 ** 9
+        if self._rto < self.MIN_RTO:
+            self._rto = self.MIN_RTO
+        # CHANGED: upper bound (RFC 6298 2.5); also keeps 'rto << delay'
+        # within reasonable limits
+        self._rto = min(self._rto, self.MAX_RTO)

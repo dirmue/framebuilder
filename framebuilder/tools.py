@@ -4,11 +4,28 @@ import socket
 import re
 import struct
 import time
-import os
-import json
+import shutil
+import subprocess
+import warnings
 import framebuilder.errors as err
-from pyroute2 import NDB, IPRoute
-from pr2modules.netlink.rtnl import ndmsg
+from pyroute2 import IPRoute
+# CHANGED: 'pr2modules' only exists in pyroute2 0.6.x; newer releases ship the
+# module as 'pyroute2.netlink.rtnl'. Try the current location first.
+try:
+    from pyroute2.netlink.rtnl import ndmsg
+except ImportError:  # pragma: no cover - old pyroute2 versions
+    from pr2modules.netlink.rtnl import ndmsg
+try:
+    from pyroute2 import NetlinkError
+except ImportError:  # pragma: no cover
+    from pyroute2.netlink.exceptions import NetlinkError
+
+# CHANGED: constants for PACKET_AUXDATA (see create_socket / eth.receive)
+SOL_PACKET = 263
+PACKET_AUXDATA = 8
+TP_STATUS_CSUMNOTREADY = 1 << 3
+TP_STATUS_VLAN_VALID = 1 << 4
+TP_STATUS_VLAN_TPID_VALID = 1 << 6
 
 def to_bytes(value, num_bytes):
     '''
@@ -17,7 +34,15 @@ def to_bytes(value, num_bytes):
     :param value: Numeric Value
     :param num_bytes: Number of bytes
     '''
-    return bytes.fromhex(format(value, '0%dx' % (2 * num_bytes)))
+    # CHANGED: int.to_bytes() instead of the detour via a hex string (much
+    # faster). Values that do not fit into num_bytes used to silently produce
+    # longer byte strings (corrupting headers); now an exception is raised.
+    try:
+        return int(value).to_bytes(num_bytes, 'big')
+    except (OverflowError, TypeError, ValueError) as ex:
+        raise err.InvalidHeaderValueException(
+                '{!r} does not fit into {} byte(s)'.format(value, num_bytes)
+                ) from ex
 
 
 def get_value_at(b_obj, length=1, offset=0):
@@ -29,11 +54,13 @@ def get_value_at(b_obj, length=1, offset=0):
     :param length: Number of bytes to read (Default value = 1)
     :param offset: Start posistion (Default value = 0)
     '''
-    result = 0
-    value_list = list(b_obj[offset:offset+length])
-    for i in range(length):
-        result = (result << 8) + value_list[i]
-    return result
+    # CHANGED: int.from_bytes() instead of a Python loop. As before, an
+    # IndexError is raised if b_obj is too short.
+    chunk = b_obj[offset:offset+length]
+    if len(chunk) < length:
+        raise IndexError('need {} bytes at offset {}, got {}'.format(
+            length, offset, len(chunk)))
+    return int.from_bytes(chunk, 'big')
 
 
 def set_bytes_at(b_obj, b_data, offset=0):
@@ -45,10 +72,13 @@ def set_bytes_at(b_obj, b_data, offset=0):
     :param b_data: Data
     :param offset: Position (Default value = 0)
     '''
+    # CHANGED: plain slice assignment instead of struct.pack_into (same
+    # result, one copy less). Writing beyond the end still raises an error.
+    if offset < 0 or offset + len(b_data) > len(b_obj):
+        raise IndexError('data does not fit into target object')
     b_obj = bytearray(b_obj)
-    struct.pack_into('!%ds' % len(b_data), b_obj, offset, b_data)
-    b_obj = bytes(b_obj)
-    return b_obj
+    b_obj[offset:offset+len(b_data)] = b_data
+    return bytes(b_obj)
 
 
 def get_bytes_at(b_obj, length=1, offset=0):
@@ -136,6 +166,10 @@ def create_socket(interface, proto_id=3, blocking=1, timeout_sec=3.0):
                      other values lead to system default behavior
     :param timeout_sec: <float> Default timeout for blocking == 2
     '''
+    # CHANGED: clear error message on systems without AF_PACKET (non-Linux)
+    if not hasattr(socket, 'AF_PACKET'):
+        raise err.SocketCreationException(
+                'AF_PACKET sockets are not supported on this platform')
     try:
         packet_socket = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
         if blocking == 1:
@@ -145,12 +179,23 @@ def create_socket(interface, proto_id=3, blocking=1, timeout_sec=3.0):
         if blocking == 2:
             packet_socket.settimeout(timeout_sec)
     except OSError as create_ex:
-        raise err.SocketCreationException(create_ex.args[1])
+        # CHANGED: ex.args[1] does not exist for every OSError (IndexError)
+        raise err.SocketCreationException(
+                create_ex.strerror or str(create_ex)) from create_ex
     try:
         packet_socket.bind((interface, proto_id))
     except OSError as bind_ex:
         packet_socket.close()
-        raise err.SocketBindException(bind_ex.args[1])
+        raise err.SocketBindException(
+                bind_ex.strerror or str(bind_ex)) from bind_ex
+    # CHANGED: request PACKET_AUXDATA. The kernel then tells us for every
+    # received frame whether its checksum has not been calculated yet
+    # (checksum offloading, e.g. on veth or virtio devices) and whether a
+    # VLAN tag has been stripped by the NIC. Not fatal if unsupported.
+    try:
+        packet_socket.setsockopt(SOL_PACKET, PACKET_AUXDATA, 1)
+    except OSError:
+        pass
     return packet_socket
 
 
@@ -180,22 +225,23 @@ def calc_chksum(data):
     :param data:
     :returns: Numeric value of the calculated checksum
     '''
-    # Split data into 16 bit words
-    count = len(data) // 2
-    words = struct.unpack('!%dH' % count, data)
-
-    # initialize check sum
-    chksum = 0x0000
-
-    for i in range(count):
-        carry = 0
-        chksum += 0xffff - words[i]
-        if chksum > 0xffff:
-            carry = chksum >> 16
-            chksum &= 0xffff
-            chksum += carry
-
-    return chksum
+    # CHANGED: The former implementation looped over every 16 bit word in
+    # Python (~750 iterations per full sized segment), which was one of the
+    # main CPU bottlenecks. The one's complement sum of 16 bit words is
+    # congruent to the big integer value of the data modulo 0xffff (because
+    # 2**16 = 1 mod 0xffff), so the sum can be computed in C by int.from_bytes()
+    # and a single modulo operation. The result is bit-identical to the old
+    # loop (sum of the one's complements of all words with end around carry):
+    #   - 0      if all words are 0xffff (or there is no data)
+    #   - 0xffff if the sum is "negative zero"
+    # Odd length data is now padded with a zero byte as required by RFC 1071
+    # (the old code silently ignored the last byte).
+    if len(data) % 2:
+        data = bytes(data) + b'\x00'
+    if len(data) == 0 or data.count(0xff) == len(data):
+        return 0
+    chksum = (-int.from_bytes(data, 'big')) % 0xffff
+    return chksum if chksum != 0 else 0xffff
 
 
 def is_valid_mac_address(mac):
@@ -227,15 +273,17 @@ def is_valid_ipv4_address(ip_addr):
     '''
     if not isinstance(ip_addr, str):
         return False
-    def isIPv4(seg):
-        return str(int(seg)) == seg and 0 <= int(seg) <= 255
-    if not (ip_addr.count(".") == 3 and all(isIPv4(part) for part in ip_addr.split("."))):
+    # CHANGED: int() raised an uncaught ValueError for non-numeric parts
+    # (e.g. 'a.b.c.d'); non-ASCII digits are rejected as well now.
+    parts = ip_addr.split('.')
+    if len(parts) != 4:
         return False
-    try:
-        socket.inet_aton(ip_addr)
-        return True
-    except:
-        return False
+    for part in parts:
+        if not part.isascii() or not part.isdigit():
+            return False
+        if str(int(part)) != part or int(part) > 255:
+            return False
+    return True
 
 
 def ipv4_addr_encode(ip_addr):
@@ -245,6 +293,52 @@ def ipv4_addr_encode(ip_addr):
     :param ip: IPv4 address string in dotted decimal notation
     '''
     return format(struct.unpack('!I', socket.inet_aton(ip_addr))[0], '08x')
+
+
+def _iptables(action, in_iface, ip_addr, port, proto, direction):
+    '''
+    CHANGED: common helper for the four (un)hide functions below.
+
+    The former implementation built a shell command via str.format() and ran
+    it with os.system(). That allowed shell injection through the interface
+    name or addresses, ignored the exit status (e.g. missing root privileges)
+    and produced invalid rules if port was None. Now subprocess.run() is
+    called with an argument list and failures are reported as warnings.
+
+    :param action: '-A' (append) or '-D' (delete)
+    :param direction: 's' for source (remote) or 'd' for destination (local)
+    :returns: True if the iptables call succeeded, otherwise False
+    '''
+    if proto not in ['tcp', 'udp', 'icmp']:
+        proto = 'all'
+    if in_iface is None or ip_addr is None:
+        return False
+    iptables = shutil.which('iptables')
+    if iptables is None:
+        warnings.warn('iptables not found - the kernel may interfere with '
+                      'this connection (e.g. by sending RST segments)')
+        return False
+    cmd = [iptables, action, 'INPUT', '-i', str(in_iface), '-p', proto,
+           '-' + direction, str(ip_addr)]
+    if proto in ['tcp', 'udp']:
+        if port is None:
+            return False
+        cmd += ['--{}port'.format(direction), str(int(port))]
+    cmd += ['-j', 'DROP']
+    try:
+        result = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, check=False,
+                                timeout=10)
+    except (OSError, subprocess.SubprocessError) as ex:
+        warnings.warn('iptables failed: {}'.format(ex))
+        return False
+    if result.returncode != 0:
+        # deleting a non-existing rule is not worth a warning
+        if action != '-D':
+            warnings.warn('iptables failed: {}'.format(
+                result.stderr.decode(errors='replace').strip()))
+        return False
+    return True
 
 
 def hide_from_kernel(in_iface, remote_ip, remote_port, proto='tcp'):
@@ -258,18 +352,9 @@ def hide_from_kernel(in_iface, remote_ip, remote_port, proto='tcp'):
     :param remote_ip: <str> IP adress of the remote host
     :param remote_port: <int> remote port
     :param proto: <str> protocol (tcp, udp, icmp or all)
+    :returns: <bool> True if the rule was added
     '''
-    if proto not in ['tcp', 'udp', 'icmp']:
-        proto = 'all'
-    try:
-        if proto != 'icmp':
-            cmd = 'iptables -A INPUT -i {} -p {} -s {} --sport {} -j DROP'
-            os.system(cmd.format(in_iface, proto, remote_ip, remote_port))
-        else:
-            cmd = 'iptables -A INPUT -i {} -p {} -s {} -j DROP'
-            os.system(cmd.format(in_iface, proto, remote_ip))
-    except Exception as ex:
-        print(ex)
+    return _iptables('-A', in_iface, remote_ip, remote_port, proto, 's')
 
 
 def unhide_from_kernel(in_iface, remote_ip, remote_port, proto='tcp', delay=0):
@@ -282,21 +367,11 @@ def unhide_from_kernel(in_iface, remote_ip, remote_port, proto='tcp', delay=0):
     :param remote_port: <int> remote port
     :param proto: <str> protocol (tcp, udp, icmp or all)
     :param delay: <float> delay before removing the rule in seconds
+    :returns: <bool> True if the rule was removed
     '''
-    if proto not in ['tcp', 'udp', 'icmp']:
-        proto = 'all'
-    try:
+    if delay > 0:
         time.sleep(delay)
-        if proto != 'icmp':
-            cmd = 'iptables -D INPUT -i {} -p {} -s {} --sport {} -j DROP'
-            cmd += ' 2>/dev/null'
-            os.system(cmd.format(in_iface, proto, remote_ip, remote_port))
-        else:
-            cmd = 'iptables -D INPUT -i {} -p {} -s {} -j DROP'
-            cmd += ' 2>/dev/null'
-            os.system(cmd.format(in_iface, proto, remote_ip))
-    except Exception as ex:
-        print(ex)
+    return _iptables('-D', in_iface, remote_ip, remote_port, proto, 's')
 
 
 def hide_from_krnl_in(in_iface, local_ip, local_port, proto='tcp'):
@@ -310,18 +385,9 @@ def hide_from_krnl_in(in_iface, local_ip, local_port, proto='tcp'):
     :param local_ip: <str> local IP adress
     :param local_port: <int> local port
     :param proto: <str> protocol (tcp, udp, icmp or all)
+    :returns: <bool> True if the rule was added
     '''
-    if proto not in ['tcp', 'udp', 'icmp']:
-        proto = 'all'
-    try:
-        if proto != 'icmp':
-            cmd = 'iptables -A INPUT -i {} -p {} -d {} --dport {} -j DROP'
-            os.system(cmd.format(in_iface, proto, local_ip, local_port))
-        else:
-            cmd = 'iptables -A INPUT -i {} -p {} -d {} -j DROP'
-            os.system(cmd.format(in_iface, proto, local_ip))
-    except Exception as ex:
-        print(ex)
+    return _iptables('-A', in_iface, local_ip, local_port, proto, 'd')
 
 
 def unhide_from_krnl_in(in_iface, local_ip, local_port, proto='tcp', delay=0):
@@ -334,32 +400,23 @@ def unhide_from_krnl_in(in_iface, local_ip, local_port, proto='tcp', delay=0):
     :param local_port: <int> local port
     :param proto: <str> protocol (tcp, udp, icmp or all)
     :param delay: <float> delay before removing the rule in seconds
+    :returns: <bool> True if the rule was removed
     '''
-    if proto not in ['tcp', 'udp', 'icmp']:
-        proto = 'all'
-    try:
+    if delay > 0:
         time.sleep(delay)
-        if proto != 'icmp':
-            cmd = 'iptables -D INPUT -i {} -p {} -d {} --dport {} -j DROP'
-            cmd += ' 2>/dev/null'
-            os.system(cmd.format(in_iface, proto, local_ip, local_port))
-        else:
-            cmd = 'iptables -D INPUT -i {} -p {} -d {} -j DROP'
-            cmd += ' 2>/dev/null'
-            os.system(cmd.format(in_iface, proto, local_ip))
-    except Exception as ex:
-        print(ex)
+    return _iptables('-D', in_iface, local_ip, local_port, proto, 'd')
 
 
 def get_route(dst_ip_addr):
     '''
     Return information on selected route for dst_ip_addr
     '''
-    with IPRoute() as ip:
-        try:
+    # CHANGED: only catch netlink/lookup errors instead of every exception
+    try:
+        with IPRoute() as ip:
             return ip.route('get', dst=dst_ip_addr)[0]
-        except Exception as e:
-            return None
+    except (NetlinkError, IndexError, OSError, ValueError):
+        return None
 
 
 def get_route_if_name(dst_ip):
@@ -368,10 +425,14 @@ def get_route_if_name(dst_ip):
     '''
     route = get_route(dst_ip)
     if route is not None:
-        with IPRoute() as ip:
-            link = ip.link('get', index=route.get_attr('RTA_OIF'))[0]
-            return link.get_attr('IFLA_IFNAME')
-    raise err.DestinationUnreachableException(dst_ip) 
+        # CHANGED: handle failing link lookups
+        try:
+            with IPRoute() as ip:
+                link = ip.link('get', index=route.get_attr('RTA_OIF'))[0]
+                return link.get_attr('IFLA_IFNAME')
+        except (NetlinkError, IndexError, OSError):
+            pass
+    raise err.DestinationUnreachableException(dst_ip)
 
 
 def get_route_gateway(dst_ip):
@@ -381,18 +442,27 @@ def get_route_gateway(dst_ip):
     route = get_route(dst_ip)
     if route is not None:
         return route.get_attr('RTA_GATEWAY')
-    raise err.DestinationUnreachableException(dst_ip) 
+    raise err.DestinationUnreachableException(dst_ip)
 
 
 def get_ifattr(ifname, attr):
     '''
-    Return MTU of an interface
+    Return attribute attr (e.g. 'address', 'mtu') of an interface or None
+
+    CHANGED: NDB() starts a background thread and an SQLite database on every
+    call, which took several hundred milliseconds. A single RTM_GETLINK
+    request via IPRoute returns the same information much faster. The
+    attribute names are mapped to netlink names ('mtu' -> 'IFLA_MTU').
     '''
-    with NDB() as ndb:
-        try:
-            return ndb.interfaces[ifname].get(attr)
-        except KeyError:
-            return None
+    try:
+        with IPRoute() as ip:
+            idx = ip.link_lookup(ifname=ifname)
+            if not idx:
+                return None
+            link = ip.link('get', index=idx[0])[0]
+            return link.get_attr('IFLA_' + attr.upper())
+    except (NetlinkError, IndexError, OSError):
+        return None
 
 
 def get_mac_addr(ifname):
@@ -414,13 +484,14 @@ def get_interface_by_address(ip_address):
     Look up local IP addresses and return interface name if given IP
     address is found
     '''
-    with IPRoute() as ip:
-        try:
+    try:
+        with IPRoute() as ip:
             addr_info = ip.get_addr(address=ip_address)[0]
             if_index = addr_info['index']
             return ip.get_links(if_index)[0].get_attr('IFLA_IFNAME')
-        except IndexError:
-            return None
+    # CHANGED: netlink errors are handled as well
+    except (IndexError, NetlinkError, OSError):
+        return None
 
 
 def get_local_IP_addresses(family=None):
@@ -435,7 +506,6 @@ def get_local_IP_addresses(family=None):
     :param family: address family (optional, 4=IPv4, 6=IPv6)
     '''
     result = {}
-    ifaddr = ()
     with IPRoute() as ip:
         if family == 6:
             if_addr = ip.get_addr(family=10)
@@ -443,12 +513,16 @@ def get_local_IP_addresses(family=None):
             if_addr = ip.get_addr(family=2)
         else:
             if_addr = ip.get_addr()
+        # CHANGED: resolve all interface names with one netlink request
+        # instead of one request per address
+        if_names = {link['index']: link.get_attr('IFLA_IFNAME')
+                    for link in ip.get_links()}
         for if_data in if_addr:
-            if_name = ip.link('get', index=if_data['index'])[0].get_attr('IFLA_IFNAME')
-            if result.get(if_name, None) == None:
-                result[if_name] = [if_data.get_attr('IFA_ADDRESS')]
-            else:
-                result[if_name].append(if_data.get_attr('IFA_ADDRESS'))
+            if_name = if_names.get(if_data['index'])
+            if if_name is None:
+                continue
+            result.setdefault(if_name, []).append(
+                    if_data.get_attr('IFA_ADDRESS'))
     return result
 
 
@@ -479,17 +553,16 @@ def get_mac_for_dst_ip(ip_addr):
         raise err.FailedMACQueryException(ip_addr)
     gateway = rt_info.get_attr('RTA_GATEWAY')
     # check if there is a gateway and query neighbor cache for MAC address
-    if gateway is not None:
-        with IPRoute() as ip:
-            for n_entry in ip.get_neighbours():
-                if n_entry.get_attr('NDA_DST') == gateway:
-                    return n_entry.get_attr('NDA_LLADDR')
     # if not query neighbor cache for destination IP address directly
-    else:
-        with IPRoute() as ip:
-            for n_entry in ip.get_neighbours():
-                if n_entry.get_attr('NDA_DST') == ip_addr:
-                    return n_entry.get_attr('NDA_LLADDR')
+    lookup_ip = gateway if gateway is not None else ip_addr
+    # CHANGED: skip entries without link layer address (e.g. state FAILED or
+    # INCOMPLETE) instead of returning None
+    with IPRoute() as ip:
+        for n_entry in ip.get_neighbours():
+            if n_entry.get_attr('NDA_DST') == lookup_ip:
+                lladdr = n_entry.get_attr('NDA_LLADDR')
+                if lladdr is not None:
+                    return lladdr
     raise err.FailedMACQueryException(ip_addr)
 
 
@@ -501,8 +574,14 @@ def set_neigh(if_name, ip_addr, mac_addr='00:00:00:00:00:00', state='failed'):
     :param ip_addr: target IP address
     :param mac_addr: MAC address
     '''
+    if state not in ndmsg.states:
+        raise ValueError('invalid neighbour state: {}'.format(state))
     with IPRoute() as ip:
-        idx = ip.link_lookup(ifname=if_name)[0]
+        # CHANGED: clear error instead of an IndexError for unknown devices
+        idx = ip.link_lookup(ifname=if_name)
+        if not idx:
+            raise err.InvalidInterfaceException(if_name)
+        idx = idx[0]
         ip.neigh('set',
                  dst=ip_addr,
                  lladdr=mac_addr,
@@ -534,7 +613,8 @@ def get_rfc793_isn():
     Return a new 32 bit initial TCP segment number based on the insecure
     (but simple) RFC793 timer method
     '''
-    return (int(time.time_ns() // 1e3) >> 2) & 0xffffffff
+    # CHANGED: integer division; '// 1e3' produced a float and lost precision
+    return ((time.time_ns() // 1000) >> 2) & 0xffffffff
 
 
 def tcp_sn_lt(val1, val2):
@@ -543,8 +623,10 @@ def tcp_sn_lt(val1, val2):
     :param val1: first sequence number
     :param val2: second sequence number
     '''
-    return (val1 < val2 and val2 - val1 < 2**31) or \
-           (val1 > val2 and val1 - val2 > 2**31)
+    # CHANGED: equivalent single modulo comparison; also correct for values
+    # that have not been wrapped to 32 bits by the caller (e.g. RCV.NXT +
+    # RCV.WND), which the old implementation compared incorrectly.
+    return 0 < ((val2 - val1) & 0xffffffff) < 0x80000000
 
 
 def tcp_sn_gt(val1, val2):
@@ -553,22 +635,19 @@ def tcp_sn_gt(val1, val2):
     :param val1: first sequence number
     :param val2: second sequence number
     '''
-    return (val1 < val2 and val2 - val1 > 2**31) or \
-           (val1 > val2 and val1 - val2 < 2**31)
+    # CHANGED: see tcp_sn_lt()
+    return 0 < ((val1 - val2) & 0xffffffff) < 0x80000000
 
 
 def get_local_tcp_port():
     '''
     Return an available TCP client port
     '''
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        sock.connect(('127.0.0.1', 0))
-    except:
-        pass
-    local_port = sock.getsockname()[1]
-    sock.close()
-    return local_port
+    # CHANGED: bind() to port 0 lets the OS choose a free ephemeral port; the
+    # former connect() to port 0 always failed and swallowed the exception.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(('', 0))
+        return sock.getsockname()[1]
 
 
 def mod32(value: int):

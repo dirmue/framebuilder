@@ -153,6 +153,13 @@ class IncompleteIPv4HeaderException(Exception):
     '''
     Exception raised when no or incomplete IPv4 header is passed
     '''
+    # CHANGED: ipv4.from_bytes() passes the data as argument - accept it
+    # explicitly (the default Exception.__init__ did as well, but this makes
+    # the interface obvious)
+    def __init__(self, data=None):
+        self.data = data
+        super().__init__()
+
     def __str__(self):
         return 'IPv4 header missing or incomplete!'
 
@@ -175,3 +182,16 @@ class DestinationUnreachableException(Exception):
 
     def __str__(self):
         return 'Destination unreachable: {}'.format(self.ip_addr)
+
+
+class SocketSendException(Exception):
+    '''
+    CHANGED: new exception raised if sending a frame fails permanently (e.g.
+    interface down); transient errors still return 0 bytes sent
+    '''
+    def __init__(self, err_msg):
+        self.err_msg = err_msg
+        super().__init__(err_msg)
+
+    def __str__(self):
+        return 'Could not send frame: {}'.format(self.err_msg)
